@@ -82,6 +82,10 @@ fn do_close(fixed_at_the_opening: bool, wallet_starts: bool, wallet_opens: bool)
 	} else {
 		create_announced_chan_between_nodes_with_value(&nodes, 1, 0, 100_000, 40_000_000)
 	};
+	// engine v397: the mark on the channel as listed says which kind it is, before any close has begun
+	let listed = nodes[0].node.list_channels().into_iter().find(|c| c.channel_id == chan.2).expect("the channel is listed");
+	assert_eq!(listed.lij_shutdown_script_set, fixed_at_the_opening, "lij_shutdown_script_set: true only where the address was fixed at the opening");
+	assert_eq!(listed.channel_shutdown_state, Some(crate::ln::channel_state::ChannelShutdownState::NotShuttingDown));
 	if !fixed_at_the_opening {
 		wallet_signer.expect(OnGetShutdownScriptpubkey { returns: at_the_close.clone() });
 	}

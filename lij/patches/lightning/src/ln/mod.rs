@@ -105,6 +105,14 @@ mod lij_move_tests;
 mod lij_close_script_tests;
 #[cfg(test)]
 #[allow(unused_mut)]
+mod lij_close_into_tests;
+// LIJ PATCH v399 (2026-11-29): the closing fee fixed before the close begins, for a channel this wallet opened
+// (channelmanager::lij_fixed_close_fee; channel.rs calculate_closing_fee_limits and closing_signed).
+#[cfg(test)]
+#[allow(unused_mut)]
+mod lij_fixed_close_fee_tests;
+#[cfg(test)]
+#[allow(unused_mut)]
 mod offers_tests;
 #[cfg(test)]
 #[allow(unused_mut)]

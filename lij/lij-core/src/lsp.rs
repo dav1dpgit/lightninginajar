@@ -43,6 +43,14 @@ pub fn registry_read_skipped(offline_start: bool, route_pref: &str, registry_is_
     None
 }
 
+/// v400 (first-provider round 1; DP 2026-11-27 "on first setup of a wallet the user will must choose which LSP, no
+/// default"): does this wallet wait for its user to choose a provider? Yes when nothing ties it to one: no choice kept
+/// on the device, no channel, and no provider in use this session. Such a wallet is given no provider by the engine
+/// and reads no registry at its start. A wallet with a kept choice or a channel is never asked.
+pub fn needs_provider_choice(has_kept_choice: bool, has_channel: bool, has_active: bool) -> bool {
+    !has_kept_choice && !has_channel && !has_active
+}
+
 /// A registered Lightning Service Provider.
 /// Fetched from your Cloudflare Worker LSP registry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -513,6 +521,17 @@ mod tests {
         assert_eq!(registry_read_skipped(false, ROUTE_PREF_DIRECT_FIRST, true, true), None);
         // the time limit is a real number, short enough for a boot
         assert!(REGISTRY_READ_TIMEOUT_SECS >= 3 && REGISTRY_READ_TIMEOUT_SECS <= 15);
+    }
+
+    #[test]
+    fn v400_a_wallet_with_nothing_that_ties_it_to_a_provider_waits_for_its_users_choice() {
+        // a new wallet, or one brought back from its 12 words alone that found no channel
+        assert!(needs_provider_choice(false, false, false));
+        // a kept choice, a channel, or a provider in use this session: never asked
+        assert!(!needs_provider_choice(true, false, false));
+        assert!(!needs_provider_choice(false, true, false));
+        assert!(!needs_provider_choice(false, false, true));
+        assert!(!needs_provider_choice(true, true, true));
     }
 
     #[test]

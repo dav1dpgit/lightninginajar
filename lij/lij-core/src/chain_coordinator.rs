@@ -141,6 +141,13 @@ pub struct IndependentConfirmation {
     /// is being promoted to authoritative. Logged and recorded in the
     /// coordinator's event ring so the decision is reviewable later.
     pub reason: String,
+    /// v401 (S73): this transaction is the FUNDING of one of the wallet's own channels -- the funding heal's, or
+    /// the closing transaction of a move, which is also the new channel's funding. A funding is never handed to the
+    /// library on this lane in a block above the library's newest block (see `ingest_independent_confirmation`).
+    pub opens_channel: bool,
+    /// v401: the library's newest block (`ChannelManager::current_best_block`), read by the caller in the same
+    /// breath as the call. `None` where the caller cannot know it; the coordinator's own floor is used then.
+    pub library_best: Option<u32>,
 }
 
 /// Tx status as observed by an external source (used by independent path).
@@ -170,6 +177,10 @@ pub enum ChainEvent {
     /// (offline force-close recovery path). Distinct from
     /// `IndependentTxStatusObserved` which is verify-only.
     IndependentConfirmation { txid: Txid, height: u32, reason: String },
+    /// v401 (S73): a channel's FUNDING came on the independent lane in a block ABOVE the library's newest block and
+    /// was NOT handed over. It waits: the provider's lane gives the block first and then the transaction, and the
+    /// independent lane tries again on its next pass. `best`: the library's newest block (None: not known).
+    FundingHeldAboveBest { txid: Txid, height: u32, best: Option<u32> },
     AdminForceUnconfirm { txid: Txid, reason: String },
     WatchTxRegistered { txid: Txid },
     WatchOutputRegistered { txid: Txid, vout: u32 },
@@ -304,6 +315,9 @@ pub struct ChainCoordinator {
     // block and reading 1-conf fundings as 0 confs.
     ldk_best_floor: Option<u32>,
 
+    // v401: the funding last held above the library's newest block -- one event per held funding, not one per pass.
+    last_funding_held: Option<(Txid, u32)>,
+
     // Diagnostic ring buffer.
     event_log: VecDeque<ChainEvent>,
 }
@@ -322,6 +336,7 @@ impl ChainCoordinator {
             last_independent_update: None,
             bridge_observed_tip: None,
             ldk_best_floor: None,
+            last_funding_held: None,
             event_log: VecDeque::with_capacity(MAX_EVENT_LOG_SIZE),
         }
     }
@@ -626,6 +641,35 @@ impl ChainCoordinator {
         conf: IndependentConfirmation,
     ) -> PendingLdkAction {
         self.last_independent_update = Some(now_ms());
+
+        // v401 (S73, Tue 2026-12-01 -- a channel of DP's was closed by force by the library: "Funding transaction
+        // was un-confirmed. Locked at 1 confs, now have 0 confs."). The library's channel manager closes an open
+        // channel whose funding is on record in a block ABOVE its newest block at the next re-check at a lower
+        // block -- and it re-checks EVERY channel whenever a confirmation in a lower block is given. A channel that
+        // asks 1 confirmation is open the moment its funding is on record. This lane was built for closes (the
+        // library's monitors take a transaction above their newest block and raise their own block number); the
+        // walker of closed channels handed over a move's closing transaction, which is also the new channel's
+        // funding, in block 978,213 while the library stood at 978,210, and then an older close in 978,121.
+        // THE RULE: on this lane a FUNDING above the library's newest block is not handed over and not recorded.
+        // It waits. The provider's lane has kept the same rule since v231 (the block first, a confirmation above its
+        // tip held). No block number is taken from this lane: one chain server's answer never moves the library's
+        // newest block. A close that opens nothing goes as before.
+        let already = self.confirmed_txs.get(&conf.txid).map_or(false, |e| e.height == conf.height);
+        if conf.opens_channel && !already {
+            let best = conf.library_best.or(self.ldk_best_floor);
+            if best.map_or(true, |b| conf.height > b) {
+                if self.last_funding_held != Some((conf.txid, conf.height)) {
+                    self.last_funding_held = Some((conf.txid, conf.height));
+                    self.push_event(ChainEvent::FundingHeldAboveBest { txid: conf.txid, height: conf.height, best });
+                    log::warn!(
+                        "[ChainCoordinator] independent lane: funding {} in block {} is above the library's newest block {:?} -- NOT handed over, it waits (reason: {})",
+                        conf.txid, conf.height, best, conf.reason
+                    );
+                }
+                return PendingLdkAction::None;
+            }
+            if self.last_funding_held.map_or(false, |(t, _)| t == conf.txid) { self.last_funding_held = None; }
+        }
 
         if let Some(existing) = self.confirmed_txs.get(&conf.txid) {
             if existing.height == conf.height {
@@ -1007,5 +1051,113 @@ mod tests {
             c.bridge_observed_tip(),
             Some((948015, dummy_blockhash(0xcc))),
         );
+    }
+
+    // ── v401 (S73): a funding above the library's newest block waits ────────────────────────────────────────────
+
+    fn dummy_raw_tx(seed: u8) -> Vec<u8> {
+        let mut b = Vec::with_capacity(60);
+        b.extend_from_slice(&2u32.to_le_bytes());            // version
+        b.push(1);                                            // one input
+        b.extend_from_slice(&[seed; 32]);                     //   the outpoint's txid
+        b.extend_from_slice(&0u32.to_le_bytes());             //   its index
+        b.push(0);                                            //   an empty script
+        b.extend_from_slice(&0xffff_ffffu32.to_le_bytes());   //   sequence
+        b.push(1);                                            // one output
+        b.extend_from_slice(&1000u64.to_le_bytes());          //   1,000 sats
+        b.push(0);                                            //   an empty script
+        b.extend_from_slice(&0u32.to_le_bytes());             // lock time
+        b
+    }
+
+    /// A confirmation from the independent lane. `opens`: it is the funding of one of the wallet's channels.
+    /// `best`: the library's newest block as the caller read it.
+    fn indep(seed: u8, height: u32, opens: bool, best: Option<u32>) -> IndependentConfirmation {
+        let raw = dummy_raw_tx(seed);
+        let tx: Transaction = bitcoin::consensus::deserialize(&raw).expect("the test transaction decodes");
+        IndependentConfirmation {
+            txid: tx.compute_txid(),
+            height,
+            block_hash: dummy_blockhash(seed),
+            tx_index: 0,
+            raw_tx: raw,
+            block_header: dummy_header(height),
+            reason: "test".to_string(),
+            opens_channel: opens,
+            library_best: best,
+        }
+    }
+
+    fn held(c: &ChainCoordinator) -> usize {
+        c.event_log.iter().filter(|e| matches!(e, ChainEvent::FundingHeldAboveBest { .. })).count()
+    }
+
+    /// The morning of Tue 2026-12-01, call for call (the close tape's six events). The library stands at 978,210.
+    #[test]
+    fn s73_a_moves_closing_transaction_that_funds_the_new_channel_waits_for_the_block() {
+        let mut c = ChainCoordinator::new(0, BlockHash::all_zeros());
+        c.seed_floor(978_210, dummy_blockhash(0x41));
+        c.ingest_independent_tip(978_263, dummy_blockhash(0x00));
+
+        // 3: the walker finds the old channel closed by the move's transaction in 978,213: it funds the new channel
+        let funding = indep(0x98, 978_213, true, Some(978_210));
+        let txid = funding.txid;
+        assert!(c.ingest_independent_confirmation(funding).is_none(), "a funding above the newest block is not handed over");
+        assert!(!c.is_confirmed(&txid), "and it is not on the coordinator's record, so it is tried again");
+        assert_eq!(held(&c), 1);
+
+        // 4: the walker's next find, an older close in 978,121: it goes -- the library re-checks at 978,210 and finds
+        // no channel recorded above it
+        assert!(matches!(c.ingest_independent_confirmation(indep(0xcc, 978_121, false, Some(978_210))), PendingLdkAction::TransactionsConfirmed { height: 978_121, .. }));
+
+        // the walker's next pass, the provider's tip not yet in: still held, and the tape gets no second line
+        assert!(c.ingest_independent_confirmation(indep(0x98, 978_213, true, Some(978_210))).is_none());
+        assert_eq!(held(&c), 1, "one event per held funding, not one per pass");
+
+        // the provider's tip: 978,210 -> 978,263
+        assert!(matches!(c.ingest_bridge_tip(978_263, dummy_blockhash(0x63), dummy_header(978_263)), PendingLdkAction::BestBlockUpdated { height: 978_263, .. }));
+
+        // now the same transaction is at 51 confirmations for the library: handed over, and on record
+        assert!(matches!(c.ingest_independent_confirmation(indep(0x98, 978_213, true, Some(978_263))), PendingLdkAction::TransactionsConfirmed { height: 978_213, .. }));
+        assert!(c.is_confirmed(&txid));
+        // and once more: already on record at that block, nothing is done twice
+        assert!(c.ingest_independent_confirmation(indep(0x98, 978_213, true, Some(978_263))).is_none());
+        assert_eq!(held(&c), 1);
+    }
+
+    #[test]
+    fn s73_a_funding_at_or_below_the_newest_block_is_handed_over() {
+        let mut c = ChainCoordinator::new(0, BlockHash::all_zeros());
+        c.seed_floor(978_210, dummy_blockhash(0x41));
+        assert!(matches!(c.ingest_independent_confirmation(indep(1, 978_210, true, Some(978_210))), PendingLdkAction::TransactionsConfirmed { height: 978_210, .. }));
+        assert!(matches!(c.ingest_independent_confirmation(indep(2, 978_100, true, Some(978_210))), PendingLdkAction::TransactionsConfirmed { height: 978_100, .. }));
+        assert_eq!(held(&c), 0);
+    }
+
+    /// The lane was built for closes: the library's monitors take one above their newest block. Unchanged.
+    #[test]
+    fn s73_a_close_that_opens_nothing_goes_as_before_above_the_newest_block() {
+        let mut c = ChainCoordinator::new(0, BlockHash::all_zeros());
+        c.seed_floor(978_210, dummy_blockhash(0x41));
+        assert!(matches!(c.ingest_independent_confirmation(indep(3, 978_213, false, Some(978_210))), PendingLdkAction::TransactionsConfirmed { height: 978_213, .. }));
+        assert_eq!(held(&c), 0);
+        // and no block number is taken from this lane: the floor stands where the library stands
+        assert_eq!(c.ldk_best_floor, Some(978_210));
+    }
+
+    /// The caller's reading of the library is the truth; the coordinator's floor is the second choice; with
+    /// neither, a funding waits.
+    #[test]
+    fn s73_which_block_number_a_funding_is_measured_against() {
+        let mut c = ChainCoordinator::new(0, BlockHash::all_zeros());
+        // nothing known: held
+        assert!(c.ingest_independent_confirmation(indep(4, 978_213, true, None)).is_none());
+        assert_eq!(held(&c), 1);
+        // the floor alone: 978,213 is at the floor -> handed over
+        c.seed_floor(978_213, dummy_blockhash(0x41));
+        assert!(matches!(c.ingest_independent_confirmation(indep(4, 978_213, true, None)), PendingLdkAction::TransactionsConfirmed { .. }));
+        // the floor says 978,213 but the library itself is read at 978,210 (a tip minted and not yet applied): held
+        assert!(c.ingest_independent_confirmation(indep(5, 978_212, true, Some(978_210))).is_none());
+        assert_eq!(held(&c), 2);
     }
 }

@@ -17,11 +17,9 @@ use crate::{
     },
 };
 
-/// v224 (S41, DP RULED): every fresh LiJ wallet starts on LiJ-Node — the
-/// product default. Openness is the freedom to LEAVE (the marketplace and
-/// switch_lsp), not a lottery at boot. Overridable per-build via
-/// WalletConfig.preferred_lsp_pubkey.
-const DEFAULT_LSP_PUBKEY: &str = "03201938e37213f38e308c45ec7f3a32b9d45d33203bb850c9a41782389d086b0c";
+// v400 (first-provider round 1; DP 2026-11-27): there is no default provider. v224's rule ("every fresh LiJ wallet
+// starts on LiJ-Node") is gone with its constant: a wallet with no provider stays without one until its user chooses.
+// A product built on this engine that brings its own provider still names it in WalletConfig.preferred_lsp_pubkey.
 
 
 /// The main wallet object. Created once per session.
@@ -754,10 +752,9 @@ impl LijWallet {
     ///   1. the user's persisted explicit choice (fresh registry copy when
     ///      present, stored snapshot when not)
     ///   2. the LSP this wallet already holds a channel with
-    ///   3. fresh wallets: config.preferred_lsp_pubkey (integrator override),
-    ///      else the LiJ-Node default
-    ///   4. default absent/unreachable: top VIABLE listing — rank_lsps'
-    ///      last remaining selection job (display order keeps the other).
+    ///   3. v400: a wallet with neither is given NO provider — its user chooses (lsp::needs_provider_choice). The one
+    ///      exception is a product built with its own provider (config.preferred_lsp_pubkey); LiJ's page never sets it.
+    ///      There is no default and no "first one that answers" (v224's steps 3 and 4 are gone).
     async fn auto_select_lsp(&mut self, config: &WalletConfig) -> LijResult<()> {
         // v349 (S61, Step A): the Reach preference is read before the engine's first network call, and the registry
         // itself is a door: under never-cloudflare a Cloudflare-reached registry is not read when the wallet already
@@ -766,10 +763,16 @@ impl LijWallet {
         self.node.set_route_pref(config.route_pref.as_deref().unwrap_or(crate::lsp::ROUTE_PREF_DIRECT_FIRST));
         let registry_is_cloudflare = config.worker_reach.as_deref().map(|r| r != "direct").unwrap_or(true);
         let has_somewhere = self.node.load_chosen_lsp().is_some() || self.node.get_channels().map(|c| !c.is_empty()).unwrap_or(false);
+        // v400: a wallet with no provider, in a product that names none, has nothing to look up: the registry is not
+        // read at its start (the page reads it when the wallet user opens the list to choose)
+        let waits_for_choice = !has_somewhere && config.preferred_lsp_pubkey.is_none();
         // v357 (S64): offline start reads nothing — the Offline room's restore made this one network call with no
         // limit and never came back on a dead link (DP's iOS find, 2026-10-27). The rule is one function (tested).
         let offline = crate::lsp::OFFLINE_START.load(std::sync::atomic::Ordering::Relaxed);
-        let lsps = if let Some(why) = crate::lsp::registry_read_skipped(offline, self.node.route_pref(), registry_is_cloudflare, has_somewhere) {
+        let lsps = if waits_for_choice {
+            log::info!("LSP select: no provider — this wallet's user has not chosen one; nothing is chosen for them and the registry is not read");
+            vec![]
+        } else if let Some(why) = crate::lsp::registry_read_skipped(offline, self.node.route_pref(), registry_is_cloudflare, has_somewhere) {
             log::info!("LSP select: {why}");
             vec![]
         } else {
@@ -805,27 +808,33 @@ impl LijWallet {
             }
         }
 
-        // 3. Fresh wallet: integrator override, else the LiJ-Node default.
-        let default_pk = config.preferred_lsp_pubkey.as_deref().unwrap_or(DEFAULT_LSP_PUBKEY);
-        if let Some(lsp) = by_pk(default_pk) {
-            log::info!("LSP select: default {} ({})", lsp.name, lsp.pubkey);
-            match self.node.connect_lsp(lsp).await {
-                Ok(()) => return Ok(()),
-                Err(e) => log::warn!("default LSP unreachable, trying top viable listing: {e}"),
+        // 3. v400: no default and no "first that answers". Only a product built with its own provider starts with one.
+        if let Some(pk) = config.preferred_lsp_pubkey.as_deref() {
+            if let Some(lsp) = by_pk(pk) {
+                log::info!("LSP select: this product's own provider {} ({})", lsp.name, lsp.pubkey);
+                if let Err(e) = self.node.connect_lsp(lsp).await {
+                    log::warn!("this product's own provider is unreachable — no provider this session: {e}");
+                }
+                return Ok(());
             }
         }
 
-        // 4. Last resort for fresh wallets only: top viable listing.
-        if let Some(lsp) = rank_lsps(&lsps, None).first().map(|l| (*l).clone()) {
-            log::warn!("LSP select: falling back to top viable listing {} ({})", lsp.name, lsp.pubkey);
-            if let Err(e) = self.node.connect_lsp(lsp).await {
-                log::warn!("fallback LSP unreachable — wallet online but no provider yet: {e}");
-            }
-            return Ok(());
+        if has_somewhere {
+            log::warn!("LSP select: this wallet has a channel but its provider's record could not be had — no provider this session");
+        } else {
+            log::info!("LSP select: no provider — waiting for the wallet user's choice");
         }
-
-        log::warn!("No LSPs available in registry — wallet online but no channel yet");
         Ok(())
+    }
+
+    /// v400: what ties this wallet to a provider, for the page (`lsp::needs_provider_choice`). `known` is false when
+    /// the channel list cannot be read this instant — then nothing is asked of the wallet user.
+    pub fn provider_choice_json(&self) -> String {
+        let kept = self.node.load_chosen_lsp().is_some();
+        let active = self.node.active_lsp().is_some();
+        let (known, channels) = match self.node.get_channels() { Ok(c) => (true, c.len()), Err(_) => (false, 0) };
+        let needs = known && crate::lsp::needs_provider_choice(kept, channels > 0, active);
+        serde_json::json!({ "needs_choice": needs, "known": known, "kept_choice": kept, "channels": channels, "active": active }).to_string()
     }
 
     fn node_config_worker_url(&self) -> String {

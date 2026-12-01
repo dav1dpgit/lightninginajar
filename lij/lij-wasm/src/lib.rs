@@ -159,7 +159,12 @@ pub fn lij_init() {
 /// (an incremental build that skipped WASM regen). Bump on every WASM rebuild.
 #[wasm_bindgen]
 pub fn wasm_build_version() -> String {
-    "phase11-v396".to_string()  // v396 (S73 Fri 2026-11-27, DP 22:51 "Yes. Do this." — on "repair it as its own small engine change (the counter raised after every on-chain scan), with a test"): THE ADDRESS COUNTER FOLLOWS THE CHAIN. One counter hands out every address number on the receive branch of the 12 words (a new channel's keys, a destination, a sweep, and since v395 the closing address at a close). After a restore from an older backup, or from the 12 words alone (the counter starts at 0), nothing raised it to what the chain had already shown except the on-chain Receive sheet when opened; a close or a new channel soon after such a restore could be given an address the wallet had used before (no coin lost; a privacy cost). Now, after every on-chain scan, the counter is raised to one past the highest receive-branch number at which the scan's record holds a coin (tier2_wallet::next_receive_index, signer.rs raise_index_floor_to_chain; the call sits in the scan because the record is encrypted at rest and the signer cannot read it). Never lowered. Not covered, and cannot be: an address shown to someone and never paid. Test: signer.rs v396_after_a_restore_the_counter_follows_the_chain_and_a_close_reuses_no_address.
+    "phase11-v401".to_string()  // v401 (S73 Tue 2026-12-01, DP 07:53: a channel of his closed by force by the library in the night, "Funding transaction was un-confirmed. Locked at 1 confs, now have 0 confs."; 09:36 "Discuss before finalising"; 09:45 "Yes, Part 1 = ok"): ON THE INDEPENDENT LANE A CHANNEL'S FUNDING ABOVE THE LIBRARY'S NEWEST BLOCK WAITS. Seen in the close tape: at the start the library stood at 978,210; the walker of closed channels found a move's old channel closed in 978,213 and handed the closing transaction over -- it is also the new channel's funding, the provider asks 1 confirmation, the channel was open at once; the walker's next find, an older close in 978,121, made the library re-check every channel at 978,210: 0 confirmations, closed by force. The rule (chain_coordinator.rs ingest_independent_confirmation; IndependentConfirmation.opens_channel / .library_best; event FundingHeldAboveBest): a funding above the library's newest block is not handed over and not recorded on this lane; the provider's lane gives the block first (v231) and this lane tries again. Both callers: the funding heal, and the walker when the spend funds one of the wallet's channels. No block number is taken from this lane (the walker's block number is one server's answer). Closes that open nothing go as before. Library copy: tests only (lij_close_into_tests.rs: the given-up move's list; the 1-confirmation rule, three tests).
+    // "phase11-v400".to_string()  // v400 (S73 Mon 2026-11-30, DP 2026-11-27 12:12 "on first setup of a wallet the user will must choose which LSP, no default"; 11-28 21:40 "Go on all of these now"; 11-30 "Continue with the rest" — docs/design/first-provider/first-provider-r1.md): NO DEFAULT PROVIDER. auto_select_lsp gives a wallet with no kept choice and no channel NO provider (v224's "every fresh wallet starts on LiJ-Node" and its "top viable listing" fall-back are gone, with the constant); such a wallet reads no registry at its start. A product built with its own provider still names it (preferred_lsp_pubkey). lsp::needs_provider_choice is the rule (tested); provider_choice_json tells the page {needs_choice, known, kept_choice, channels, active}. A wallet with a kept choice or a channel starts exactly as before.
+    // "phase11-v399".to_string()  // v399 (S73 Sun 2026-11-29, DP 2026-11-28 21:40 "Way 2 for a channel the wallet opened … Go on all of these now"; his ruling 2 of 11-27 "one new rule in the LDK copy: the closing fee fixed before the close begins"): WAY 2 FOR A CHANNEL THIS WALLET OPENED. Such a channel's closing fee is the wallet's to pay, so the amount its closing output carries depends on the fee: the fee is fixed in whole sats at the begin (move_close_begin_own; move_close_own_fee gives the figure for a rate, at 193 virtual bytes), the new channel is opened for the balance less that fee, and the library copy signs the close at that fee and no other (lightning::ln::channelmanager::lij_fixed_close_fee: the fee range is the one figure; a counter-offer at another fee is answered with the same proposal again — read in the public LND code at v0.21.8-beta, chancloser.go 891-1010 and 1289-1395: LND, when it did not open the channel, answers the first offer with its own ideal fee and then walks 10 per cent a round toward a peer that stays, taking any offer within 30 per cent of its last). The library's registry is in memory only: the record keeps the fee and the engine gives it back before any message is handled after a reload. A channel that came by way 2 is such a channel — without this it could not move this way again.
+    // "phase11-v398".to_string()  // v398 (S73 Sat 2026-11-28, DP 21:40 "with one instruction by the wallet user it should move all automatically"): SEVERAL CHANNELS BY WAY 2, ONE AFTER THE OTHER. The one record of a move is the move in hand while the wallet's signature is at stake; a released move whose old channel is closed — and whose close is on record as the cooperative close that paid the new channel — steps aside into a list (move_close::load_past) so the next move_close_begin can follow at once, without waiting for a confirmation. The list is watched each tick: a move leaves it when its new channel is open, or on proof (six blocks) that another transaction spent its old channel, when the never-funded new channel is dropped. A new channel's record goes to its provider whether its move is in hand or in the list. No new export; no change at the signature.
+    // "phase11-v397".to_string()  // v397 (S73 Sat 2026-11-28, DP 11:13 "Go with Way 2." and "Agreed, do this." on a speed choice at the close): WAY 2 OF A CHANGE OF PROVIDER — the old channel's cooperative close pays the new channel's funding: one transaction, nothing returns on-chain. lij_core::move_close: the one record (opening, named, held, signed, saved, released, done / failed) and THE RULE AT THE SIGNATURE — a closing transaction is signed only when the wallet's output pays an address of the 12 words, or the new channel's funding script of the move on record with the amount to the sat, the record released, and the transaction the one first seen. node.rs: move_close_begin (a channel its provider opened, from engine v395 on, nothing in flight), the tick's steps, a freeze on receiving while the move goes, move_close_release, move_close_abandon; the new channel is opened as a channel a Mix pool pays for, with the new provider (UCID_MOVE_FUNDED_BIT). The closed record of the old channel says moved_into; a channel says move_funded and shutdown_script_fixed. close_channel_at_rate: a closing fee rate of the wallet user's choice on a channel the wallet opened. The closed-channel record follows the coin scan (confirmed at once, with the address number the close paid) and says how the closing address came to be (close_address_fixed_at_open, close_address_index). LDK copy: a read-only mark on ChannelDetails (lij_shutdown_script_set). Exports: move_close_begin, move_close_json, move_close_release, move_close_abandon, close_channel_at_rate.
+    // "phase11-v396".to_string()  // v396 (S73 Fri 2026-11-27, DP 22:51 "Yes. Do this." — on "repair it as its own small engine change (the counter raised after every on-chain scan), with a test"): THE ADDRESS COUNTER FOLLOWS THE CHAIN. One counter hands out every address number on the receive branch of the 12 words (a new channel's keys, a destination, a sweep, and since v395 the closing address at a close). After a restore from an older backup, or from the 12 words alone (the counter starts at 0), nothing raised it to what the chain had already shown except the on-chain Receive sheet when opened; a close or a new channel soon after such a restore could be given an address the wallet had used before (no coin lost; a privacy cost). Now, after every on-chain scan, the counter is raised to one past the highest receive-branch number at which the scan's record holds a coin (tier2_wallet::next_receive_index, signer.rs raise_index_floor_to_chain; the call sits in the scan because the record is encrypted at rest and the signer cannot read it). Never lowered. Not covered, and cannot be: an address shown to someone and never paid. Test: signer.rs v396_after_a_restore_the_counter_follows_the_chain_and_a_close_reuses_no_address.
     // "phase11-v395".to_string()  // v395 (S73 Fri 2026-11-27, DP 2026-11-26 13:50 "Agreed on 1, 2 & 3", 2026-11-27 15:38 "Go on the nice items in the order" — read as the next items of the agreed order): THE CLOSING ADDRESS IS CHOSEN AT THE CLOSE. New channels are opened and accepted with commit_upfront_shutdown_pubkey = false (four places in node.rs: the restore path, the first start, the open a pool pays for, the open the wallet's own coins pay for); when a cooperative close begins LDK asks the signer, which hands out the next address of the 12 words on the same counter. Channels open before v395 keep the address fixed at their opening. No call takes an address from outside. Tests: lij_close_script_tests.rs in the LDK copy (the close asks at the close, whichever side begins; a channel of the old way keeps its address; a close by force never asks) and signer.rs v395_… (a restore from the words derives the address). Also: the test v361_an_onchain_pay… no longer fails one run in 32.
     // "phase11-v394".to_string()  // v394 (S73 Thu 2026-11-26, DP 11:43 "Maybe we make it so the wallet can handle having a channel open from the new provider during a switch only"; his eight rulings of 12:11; 13:08 "Work to finish Way 1" — docs/design/balance-transfer/balance-transfer-r2.md): THE PROVIDER THIS WALLET IS MOVING TO. A balance transfer between providers ("pay across") sends everything the wallet can send from its channel with the provider in use to a NEW provider, which opens a channel to the wallet and passes the payment on over it. Until now the engine refused a channel opened by any provider but the one in use, so that payment could only fail. lij-core move_target.rs: ONE record — the provider, the move's payment hash, the least amount taken on it — kept in storage, over by itself after a day, cleared when that provider becomes the provider in use. For that provider, for the length of the move and for nothing else: (1) its channel is taken or refused by the same three rules as a channel from the provider in use (words-recoverable type, the app in front, zero confirmations); (2) its "the funding was given up" message is acted on, and IT is asked what became of a held funding (the provider in use is not asked about another provider's channel); (3) the new channel's record goes to it, and the retry queue waits while a move is named; (4) the move's own payment is taken only when at least the agreed amount arrives — less is sent back, and the wallet's own payment returns with it. New exports: move_target_set(record, hash, least amount), move_target_clear(), move_json(). No change to how a send is built, to the provider in use, or to any channel that is open. Tests: lij-core move_target (5) and, in the patched LDK's own test tools, lij_move_tests.rs (2: one payment hash out through the old provider and in through the new one — taken, and not taken).
     // "phase11-v393".to_string()  // v393 (S72 Thu 2026-11-26, DP 07:44 "To your Questions: 1. Yes 2. Yes 3. Yes" and his two new items — docs/design/routes/sigcheck-r2.md, docs/design/channels/force-close-wait-r1.md, docs/design/subscriptions/refund-close-r2.md): (1) THE WALLET'S LOCK ANSWERS "BUSY"; IT NEVER TRAPS. In the browser a call that takes the wallet while another holds it across a network wait made std's Mutex panic ("cannot recursively acquire mutex") — a trap the page saw as "unreachable", the call lost. Every lock of the wallet now goes through WalletLock: free, it is taken; held, the caller gets an ordinary WALLET_BUSY error. list_lsps and switch_lsp read the registry WITHOUT the wallet (they held it through the whole read). (2) REGISTRIES THAT SIGN, KNOWN BEFORE ANY ANSWER: registry_must_sign — the page names the registries of its own table that sign, before the wallet starts; an unsigned record from one of them is refused at the first contact (until now only after one good signature had been seen from it). (3) close_waits_json: for each channel, the number of blocks this wallet's own output waits after ITS close transaction is in a block (the provider's to_self_delay) and whether the channel has anchors; maturing_balances_json says whose close transaction each amount comes out of. For the CHANNELS drill-down's row "Available to you". One read-only getter added to the vendored LDK (lij_holder_csv). (4) Subscriptions, format round 5: a refund's state "declined" is read and kept, and a declined refund takes no new address; an end that carried no address takes one later (test). Tests: v393_a_registry_named_as_signing_is_held_to_it_at_the_first_contact; the refund lines in s71_the_sidecars_answers_pass_the_wallets_checks.
@@ -2161,6 +2166,13 @@ impl LijWalletHandle {
                     Ok(Some(n)) => log::info!("[tier2] v396: the address counter raised to {n} — the chain shows a coin at receive number {}", n - 1),
                     Ok(None) => {}
                     Err(e) => log::warn!("[tier2] v396: the address counter could not be raised: {e}"),
+                }
+                // v397 (DP 2026-11-28 "The four additions are good"): the closed-channel records follow the scan — a close whose coin
+                // this scan holds in a block is marked confirmed now, not on the watcher's later turn, and learns its address number
+                match wallet.node().closed_records_follow_the_scan(&view) {
+                    Ok(0) => {}
+                    Ok(n) => log::info!("[tier2] v397: {n} closed-channel record(s) marked confirmed from this scan"),
+                    Err(e) => log::warn!("[tier2] v397: the closed-channel records could not follow the scan: {e}"),
                 }
             }
 
@@ -6446,6 +6458,18 @@ impl LijWalletHandle {
     /// The frontend's getActiveLsp() helper already calls this binding; once
     /// this method ships, the LSP fields on Cards 2 and 3 will populate and
     /// the LSP relationship card on the Connection screen will render.
+    /// v400 (first-provider round 1): what ties this wallet to a provider — {needs_choice, known, kept_choice,
+    /// channels, active} (JSON). `needs_choice` is true only for a wallet with no kept choice, no channel and no
+    /// provider in use. WALLET_BUSY when the engine cannot be asked this instant.
+    #[wasm_bindgen]
+    pub fn provider_choice_json(&self) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() {
+            Ok(w) => w,
+            Err(_) => return Err(JsValue::from_str("WALLET_BUSY")),
+        };
+        Ok(wallet.provider_choice_json())
+    }
+
     #[wasm_bindgen]
     pub fn active_lsp_json(&self) -> Result<Option<String>, JsValue> {
         // Phase 3.8.B: try_lock to avoid recursive-mutex panic when an async
@@ -6476,6 +6500,78 @@ impl LijWalletHandle {
             .map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
         wallet.close_channel(channel_id_hex)
             .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// v397 (DP 2026-11-28 "Agreed, do this." — a speed choice at the close for a channel the wallet opened): the
+    /// cooperative close asking for a closing fee of at least `sat_per_vb`. It counts only where this wallet pays the
+    /// closing fee (a channel it opened); on a channel the provider opened the provider pays and names the fee.
+    /// 0 = `close_channel`.
+    #[wasm_bindgen]
+    pub fn close_channel_at_rate(&self, channel_id_hex: &str, sat_per_vb: u32) -> Result<(), JsValue> {
+        let wallet = self.inner.lock()
+            .map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+        wallet.node().close_channel_at_rate(channel_id_hex, sat_per_vb)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    // ── v397 (S73, DP 2026-11-28 "Go with Way 2."): WAY 2 OF A CHANGE OF PROVIDER — the old channel's cooperative close
+    // pays the new channel's funding (lij_core::move_close; docs/design/balance-transfer/balance-transfer-r4.md, -r5.md)
+
+    /// BEGIN. `lsp_json` is the registry record of the provider the wallet moves to (the wallet must be connected to
+    /// it: `connect_to_peer`); `old_channel_id_hex` the channel to move — one its provider opened, from engine v395
+    /// on, with no payment in flight. Answers the record (`move_close_json`). The steps then go by themselves up to
+    /// "saved"; the page pushes the Black start kit when that is on and calls `move_close_release`.
+    #[wasm_bindgen]
+    pub fn move_close_begin(&self, lsp_json: &str, old_channel_id_hex: &str) -> Result<String, JsValue> {
+        let target: lij_core::lsp::LspInfo = serde_json::from_str(lsp_json)
+            .map_err(|e| JsValue::from_str(&format!("not a provider record: {e}")))?;
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        wallet.node().move_close_begin(target, old_channel_id_hex).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// v399 — BEGIN, for a channel THIS WALLET opened. The wallet pays that channel's closing fee, so the fee is fixed
+    /// here, in whole sats, before anything is opened or closed (`move_close_own_fee` gives the figure for a rate).
+    /// The new channel's size is the wallet's balance in the old channel less this fee, to the sat; the library signs
+    /// the closing transaction at this fee and no other. Everything after the begin is as in `move_close_begin`.
+    #[wasm_bindgen]
+    pub fn move_close_begin_own(&self, lsp_json: &str, old_channel_id_hex: &str, closing_fee_sats: u32) -> Result<String, JsValue> {
+        let target: lij_core::lsp::LspInfo = serde_json::from_str(lsp_json)
+            .map_err(|e| JsValue::from_str(&format!("not a provider record: {e}")))?;
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        wallet.node().move_close_begin_own(target, old_channel_id_hex, closing_fee_sats as u64).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// v399: the fixed closing fee, in whole sats, for a rate in sats per virtual byte (the closing transaction is
+    /// reckoned at `lij_core::move_close::OWN_CLOSE_VBYTES` virtual bytes).
+    #[wasm_bindgen]
+    pub fn move_close_own_fee(&self, sat_per_vb: u32) -> u32 {
+        lij_core::move_close::own_close_fee_sats(sat_per_vb as u64).min(u32::MAX as u64) as u32
+    }
+
+    /// The move's record — `null` when none, else `{"new_provider","new_provider_name","old_provider",
+    /// "old_channel_id","amount_sats","new_channel_id","funding_script","promised_txid","promised_vout","state",
+    /// "failed_why","began_unix","held_unix","live","hold_deadline_secs"}`; `state` is one of opening, named, held,
+    /// signed, saved, released, done, failed.
+    #[wasm_bindgen]
+    pub fn move_close_json(&self) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        Ok(wallet.node().move_close_json())
+    }
+
+    /// RELEASE (only from "saved"): the wallet signs the closing transaction it noted — the one transaction of the
+    /// move. After this the move cannot be given up.
+    #[wasm_bindgen]
+    pub fn move_close_release(&self) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        wallet.node().move_close_release().map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// GIVE THE MOVE UP (before the release). The new channel, never funded, is dropped. If the old channel's close
+    /// was already asked for, it is not signed for the new channel and ends by the wallet's own close by force.
+    #[wasm_bindgen]
+    pub fn move_close_abandon(&self, why: &str) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        wallet.node().move_close_abandon(why).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Force close a channel. Destructive — UI must confirm first.

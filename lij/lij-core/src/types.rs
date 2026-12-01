@@ -88,6 +88,14 @@ pub struct ChannelInfo {
     /// is "Opening — waiting for the pool" (§6.3.1).
     #[serde(default)]
     pub pool_funded: bool,
+    /// v397 (way 2 of a change of provider): the closing transaction of the wallet's channel with the provider it left
+    /// funds this channel.
+    #[serde(default)]
+    pub move_funded: bool,
+    /// v397: this side's closing address was fixed when the channel was opened (a channel from before engine v395); it
+    /// cannot be chosen at the close, and the channel cannot be moved by way 2.
+    #[serde(default)]
+    pub shutdown_script_fixed: bool,
     /// v334 (S59, DP 2026-10-14 — a pool-funded channel's "moved to Lightning" line): the block the funding is in, read
     /// from the channel's short channel id (its upper 24 bits); None until the funding is in a block.
     #[serde(default)]

@@ -19905,3 +19905,26 @@ pub mod lij_no_broadcast {
 	/// Is the channel marked?
 	pub fn contains(id: &ChannelId) -> bool { SET.lock().unwrap().as_ref().map(|s| s.contains(id)).unwrap_or(false) }
 }
+
+/// LiJ (engine v399 — way 2 for a channel this wallet opened): THE CLOSING FEE FIXED BEFORE THE CLOSE BEGINS.
+/// A channel registered here closes cooperatively at exactly this fee, in whole sats, and at no other: where this side
+/// pays the closing fee (it opened the channel), the amount its closing output carries is then known to the sat before
+/// the close is asked for — which a closing output that funds another channel needs. `Channel` asks here in
+/// `calculate_closing_fee_limits` (the range becomes this one figure) and in `closing_signed` (a counter-offer at
+/// another fee is answered with the same proposal again; the two-tick timer ends a bargaining that does not come to
+/// it). Kept by the application across restarts (the registry itself is in memory only).
+pub mod lij_fixed_close_fee {
+	use crate::ln::types::ChannelId;
+	use std::collections::HashMap;
+	use std::sync::Mutex;
+	static MAP: Mutex<Option<HashMap<ChannelId, u64>>> = Mutex::new(None);
+	/// Fix the closing fee of a channel, in whole sats.
+	pub fn insert(id: &ChannelId, fee_sats: u64) { MAP.lock().unwrap().get_or_insert_with(HashMap::new).insert(*id, fee_sats); }
+	/// Clear it.
+	pub fn remove(id: &ChannelId) { if let Some(m) = MAP.lock().unwrap().as_mut() { m.remove(id); } }
+	/// The fixed closing fee of a channel, if one is set.
+	pub fn get(id: &ChannelId) -> Option<u64> { MAP.lock().unwrap().as_ref().and_then(|m| m.get(id).copied()) }
+	/// What this side answers to a `closing_signed` at `their_fee_sats`: its own fixed fee, whatever they sent — when
+	/// it pays the closing fee and a fee is fixed. `None`: no fixed fee applies, the ordinary bargaining goes on.
+	pub fn reply(fixed: Option<u64>, is_outbound: bool, _their_fee_sats: u64) -> Option<u64> { if is_outbound { fixed } else { None } }
+}

@@ -338,3 +338,36 @@ Nothing above is edited. This records one repair to how address numbers are hand
 - THE TEST: in lij-core, `signer.rs`
   `v396_after_a_restore_the_counter_follows_the_chain_and_a_close_reuses_no_address` — an older backup, the 12
   words alone, a counter already past the chain (left where it is), a record with no coin on the receive branch.
+
+## S73 AMENDMENT 3 (2026-11-28) — way 2 of a change of provider: a close that pays a new channel (engine v397)
+
+- WHAT IS NEW: for the first time a cooperative close of the wallet's can pay something that is NOT an address of
+  the 12 words — the funding script of a channel the wallet opens with the provider it moves to
+  (`lij-core/src/move_close.rs`). The closing transaction of the old channel is the funding transaction of the new
+  one. Nothing returns on-chain; no receive address is used; the address counter does not move.
+- WHAT A SCAN FROM THE 12 WORDS SEES OF IT: nothing. The balance is in the new channel. It is recovered as any
+  channel's balance is: by the channel's own state — the wallet's copy, the cloud copy, the Black start kit — and,
+  with the words alone, by the provider closing the channel (class 1/2 above) to the wallet's key.
+- THE ORDER THAT KEEPS THIS SAFE, enforced where the wallet signs (THE RULE AT THE SIGNATURE, `CloseGuard::judge`):
+  the wallet does not sign the closing transaction until (1) the new provider has signed the wallet's first
+  commitment transaction of the new channel, (2) the channel manager is written with it, (3) the page has pushed
+  the Black start kit, where that is on, and said "release". Before the wallet's signature the closing transaction
+  cannot exist; after it the wallet holds — on the phone and in the kit — a signed transaction that takes its
+  balance out of the new channel by itself.
+- THE RULE ALSO NARROWS EVERY OTHER CLOSE: a closing transaction is signed only when the wallet's output pays a
+  receive address of the 12 words (any number the wallet has given out, and any number its widest scan covers), or
+  the new channel of the one move on record, the amount to the sat, released, and the transaction the one first
+  seen. A closing transaction that pays the wallet's balance anywhere else is not signed by this wallet, whoever
+  asks.
+- WHEN A MOVE STOPS HALFWAY: before the old channel's close is asked for, nothing has changed. After that, a move
+  that cannot be finished (the new provider does not sign, the release does not come within 30 seconds) ends with
+  the new channel dropped, never funded, and the old channel closed BY FORCE — the wallet's own commitment
+  transaction, whose outputs pay the wallet's keys as every close by force does (classes above). A cooperative
+  close cannot be taken back once asked for; that is why the cost of a stop is a close by force.
+- A CHANNEL THAT CANNOT BE MOVED THIS WAY: one whose closing address was fixed at its opening (before engine v395)
+  — its close can pay only that address. The engine tells the two apart by a read-only mark on the channel as the
+  library lists it (`lij_shutdown_script_set`, docs/ldk-patches.md).
+- THE TESTS: in lij-core, `move_close.rs` (five: the rule, the record) and `signer.rs`
+  `v397_the_wallets_channel_signer_keeps_the_rule_at_the_closing_signature`; in the library copy,
+  `lij_close_into_tests.rs` (two) and the mark's check in `lij_close_script_tests.rs` (five cases).
+- NOT RUN YET: a move on real providers; a restore from the kit pushed in the middle of a move.

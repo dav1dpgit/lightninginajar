@@ -96,9 +96,12 @@ pub struct LijSignerProvider {
     /// Persistent counter for shutdown_script and destination_script
     /// allocation. Distinct from per-channel signer indexing
     /// (channel_index is encoded in keys_id and consumed by LDK only).
-    counter: PersistedCounter,
+    counter: Arc<PersistedCounter>,
     /// Bitcoin network for address encoding.
     network: Network,
+    /// v397: THE RULE AT THE SIGNATURE of a closing transaction (crate::move_close) — one, shared by every channel
+    /// signer this provider makes.
+    close_guard: Arc<crate::move_close::CloseGuard>,
     /// v185 SWEEP-DESTINATION MEMO (Session 27). One m/84 destination is
     /// pinned for the lifetime of a pending-sweep epoch and reused across
     /// the OutputSweeper's per-block regenerations, instead of minting a
@@ -146,13 +149,21 @@ impl LijSignerProvider {
         counter: PersistedCounter,
         network: Network,
     ) -> Self {
+        let counter = Arc::new(counter);
+        let close_guard = Arc::new(crate::move_close::CloseGuard::new(shutdown_xpriv, network, counter.clone()));
         Self {
             inner,
             shutdown_xpriv,
             counter,
             network,
+            close_guard,
             sweep_memo: Mutex::new(None),
         }
+    }
+
+    /// v397: the rule at the signature of a closing transaction — node.rs puts a move on record there and releases it.
+    pub fn close_guard(&self) -> &Arc<crate::move_close::CloseGuard> {
+        &self.close_guard
     }
 
     /// Access the inner KeysManager for EntropySource / NodeSigner duties
@@ -412,7 +423,7 @@ impl SignerProvider for LijSignerProvider {
                     log::info!(
                         "[terminus] signer derived WITH m/84 pin at index {channel_index}"
                     );
-                    return LijChannelSigner::new_pinned(inner_signer, channel_index, pinned);
+                    return LijChannelSigner::new_pinned(inner_signer, channel_index, pinned).with_close_guard(self.close_guard.clone());
                 }
                 Err(e) => {
                     // A marked channel whose pin cannot be derived must not
@@ -427,7 +438,7 @@ impl SignerProvider for LijSignerProvider {
                 }
             }
         }
-        LijChannelSigner::new(inner_signer, channel_index)
+        LijChannelSigner::new(inner_signer, channel_index).with_close_guard(self.close_guard.clone())
     }
 
 
@@ -470,14 +481,23 @@ pub struct LijChannelSigner {
     /// monitor derives counterparty_payment_script from the same set).
     /// None = pre-v176 passthrough, byte-identical to prior behavior.
     pinned_pubkeys: Option<ChannelPublicKeys>,
+    /// v397: the rule at the signature of a closing transaction. Every signer the provider makes carries it; a
+    /// signer built without one (tests of other things) signs as the inner signer does.
+    close_guard: Option<Arc<crate::move_close::CloseGuard>>,
 }
 
 impl LijChannelSigner {
+    pub fn with_close_guard(mut self, guard: Arc<crate::move_close::CloseGuard>) -> Self {
+        self.close_guard = Some(guard);
+        self
+    }
+
     pub fn new(inner: InMemorySigner, channel_index: u32) -> Self {
         Self {
             inner,
             channel_index,
             pinned_pubkeys: None,
+            close_guard: None,
         }
     }
 
@@ -492,6 +512,7 @@ impl LijChannelSigner {
             inner,
             channel_index,
             pinned_pubkeys: Some(pinned),
+            close_guard: None,
         }
     }
 
@@ -658,6 +679,27 @@ impl EcdsaChannelSigner for LijChannelSigner {
         closing_tx: &ClosingTransaction,
         secp_ctx: &Secp256k1<bitcoin::secp256k1::All>,
     ) -> Result<bitcoin::secp256k1::ecdsa::Signature, ()> {
+        // v397 — THE RULE AT THE SIGNATURE (crate::move_close): the wallet's output pays an address of the 12 words, or
+        // the new channel of a move on record — that one noted at first sight and signed only once released. No
+        // signature is an answer the library takes: it waits, and after two of its timer ticks closes by force.
+        if let Some(guard) = self.close_guard.as_ref() {
+            let built = closing_tx.trust().built_transaction();
+            let script = closing_tx.to_holder_script();
+            let value = closing_tx.to_holder_value_sat();
+            let vout = built.output.iter().position(|o| o.script_pubkey.as_script() == script && o.value.to_sat() == value).map(|i| i as u32);
+            let txid = built.compute_txid();
+            match guard.judge(script, value, txid, vout) {
+                crate::move_close::Verdict::Sign => {}
+                crate::move_close::Verdict::Hold(why) => {
+                    log::info!("[close-rule] closing transaction {txid} NOT SIGNED NOW — {why} ({value} sats to the wallet's output)");
+                    return Err(());
+                }
+                crate::move_close::Verdict::Refuse(why) => {
+                    log::warn!("[close-rule] closing transaction {txid} REFUSED — {why} ({value} sats to a script of {} bytes)", script.len());
+                    return Err(());
+                }
+            }
+        }
         self.inner.sign_closing_transaction(channel_parameters, closing_tx, secp_ctx)
     }
 
@@ -767,6 +809,76 @@ mod tests {
         // … and that number is inside the receive branch the restored wallet's widest scan covers
         assert!(37 < crate::tier2::branch_width(crate::tier2::CHAIN_RECEIVE, 2500), "inside the 2,500 addresses of the words a deep scan watches");
         assert_eq!(Address::from_script(&at_the_close, Network::Bitcoin).unwrap().to_string().starts_with("bc1q"), true, "an ordinary address of the words (m/84)");
+    }
+
+    /// v397 (way 2 of a change of provider, crate::move_close — THE RULE AT THE SIGNATURE, at the wallet's own channel
+    /// signer): a closing transaction is signed when the wallet's output pays an address of the 12 words; one that pays
+    /// any other script is not; the closing transaction of a move on record — paying the new channel's funding script,
+    /// the amount to the sat — is noted at first sight, not signed until released, and no other transaction is signed
+    /// for that script.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn v397_the_wallets_channel_signer_keeps_the_rule_at_the_closing_signature() {
+        use bip39::Mnemonic;
+        use bitcoin::hashes::Hash;
+        use crate::key::RootKey;
+        use lightning::ln::chan_utils::CounterpartyChannelTransactionParameters;
+        use lightning::sign::{ChannelSigner as _, SignerProvider as _};
+        use lightning::sign::ecdsa::EcdsaChannelSigner as _;
+
+        let mnemonic: Mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".parse().unwrap();
+        let root = RootKey::from_mnemonic(&mnemonic, Network::Bitcoin).unwrap();
+        let seed = root.lightning_node_key().unwrap().private_key.secret_bytes();
+        let provider = LijSignerProvider::new(Arc::new(KeysManager::new(&seed, 0, 0, false)), root.shutdown_xpriv().unwrap(), PersistedCounter::new(Arc::new(MemoryStorage::new())).unwrap(), Network::Bitcoin);
+        let secp = Secp256k1::new();
+        let signer = provider.derive_channel_signer(provider.generate_channel_keys_id(true, 0));
+        // the other side of the channel: any keys will do — the wallet's signature does not depend on them being real
+        let other = KeysManager::new(&[9u8; 32], 0, 0, false);
+        let other_signer = other.derive_channel_signer(other.generate_channel_keys_id(false, 0));
+        let funding = lightning::chain::transaction::OutPoint { txid: bitcoin::Txid::from_byte_array([5u8; 32]), index: 0 };
+        let params = ChannelTransactionParameters {
+            holder_pubkeys: signer.pubkeys(&secp),
+            holder_selected_contest_delay: 144,
+            is_outbound_from_holder: false,
+            counterparty_parameters: Some(CounterpartyChannelTransactionParameters { pubkeys: other_signer.pubkeys(&secp), selected_contest_delay: 144 }),
+            funding_outpoint: Some(funding),
+            splice_parent_funding_txid: None,
+            channel_type_features: lightning::types::features::ChannelTypeFeatures::only_static_remote_key(),
+            channel_value_satoshis: 100_000,
+        };
+        let theirs = bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([3u8; 20]));
+        let close_to = |script: ScriptBuf, sats: u64| ClosingTransaction::new(sats, 100_000 - sats - 500, script, theirs.clone(), funding.into_bitcoin_outpoint());
+        // an ordinary close: the address the signer hands out when the close begins
+        let own = provider.get_shutdown_scriptpubkey().unwrap().into_inner();
+        assert!(signer.sign_closing_transaction(&params, &close_to(own.clone(), 40_000), &secp).is_ok(), "an address of the 12 words: signed");
+        // a script that is not the wallet's: never
+        let new_channel = bitcoin::ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([7u8; 32]));
+        assert!(signer.sign_closing_transaction(&params, &close_to(new_channel.clone(), 40_000), &secp).is_err(), "a script of somebody else's: not signed");
+        // a move on record: that script is the new channel's funding script, for 40,000 sats
+        let guard = provider.close_guard().clone();
+        guard.set_move(new_channel.clone(), 40_000, None, false);
+        let the_one = close_to(new_channel.clone(), 40_000);
+        assert!(signer.sign_closing_transaction(&params, &close_to(new_channel.clone(), 39_999), &secp).is_err(), "one sat short: not signed");
+        assert!(signer.sign_closing_transaction(&params, &the_one, &secp).is_err(), "first sight: noted, not signed");
+        let noted = guard.snapshot().unwrap().promised.expect("the transaction is noted");
+        assert_eq!(noted.0, the_one.trust().built_transaction().compute_txid());
+        assert_eq!(the_one.trust().built_transaction().output[noted.1 as usize].script_pubkey, new_channel, "the noted output is the one that pays the new channel");
+        assert_eq!(the_one.trust().built_transaction().output[noted.1 as usize].value.to_sat(), 40_000);
+        assert!(signer.sign_closing_transaction(&params, &the_one, &secp).is_err(), "asked again before the release: still not signed");
+        // the same script and amount in another transaction (the other side's output differs by a fee): never
+        let another = ClosingTransaction::new(40_000, 100_000 - 40_000 - 900, new_channel.clone(), theirs.clone(), funding.into_bitcoin_outpoint());
+        assert_ne!(another.trust().built_transaction().compute_txid(), noted.0);
+        assert!(signer.sign_closing_transaction(&params, &another, &secp).is_err(), "not the transaction first seen: not signed");
+        assert!(guard.release());
+        assert!(signer.sign_closing_transaction(&params, &the_one, &secp).is_ok(), "released: the noted transaction is signed");
+        assert!(signer.sign_closing_transaction(&params, &another, &secp).is_err(), "released, but not for any other transaction");
+        // a second signer of the same wallet (another channel) shares the rule
+        let signer2 = provider.derive_channel_signer(provider.generate_channel_keys_id(true, 1));
+        assert!(signer2.sign_closing_transaction(&params, &another, &secp).is_err());
+        assert!(signer2.sign_closing_transaction(&params, &close_to(own, 12_345), &secp).is_ok(), "an ordinary close on another channel meanwhile: signed");
+        // the move over
+        guard.clear_move();
+        assert!(signer.sign_closing_transaction(&params, &the_one, &secp).is_err(), "after the move the script is a foreign script again");
     }
 
     /// v396 (DP 2026-11-27 22:51 "Yes. Do this." — round 2 §8 item 3: "a restore from an older backup followed by a

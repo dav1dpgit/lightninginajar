@@ -16,20 +16,6 @@ export class LijWalletHandle {
      * after a history clear.
      */
     abandon_payment_by_id(payment_id_hex: string): void;
-    /**
-     * Step 3.6 (F4): synchronous accessor for the currently-active LSP.
-     * Returns the LSP's info as a JSON string, or None when no LSP is set.
-     *
-     * Unlike list_lsps(), this does NOT do an HTTP fetch — it reads from
-     * in-memory state under the wallet mutex, then releases the lock before
-     * returning. Safe to call from polling loops without risking the
-     * "cannot recursively acquire mutex" panic that hit Step 3.5's hot-fix
-     * when getActiveLsp() tried list_lsps() as a fallback.
-     *
-     * The frontend's getActiveLsp() helper already calls this binding; once
-     * this method ships, the LSP fields on Cards 2 and 3 will populate and
-     * the LSP relationship card on the Connection screen will render.
-     */
     active_lsp_json(): string | undefined;
     /**
      * v309 (S56, DP 2026-10-06 "Go"): the cloud copy for these words, pulled and written with the words alone — no
@@ -157,6 +143,13 @@ export class LijWalletHandle {
      * later via the closed-channels list.
      */
     close_channel(channel_id_hex: string): void;
+    /**
+     * v397 (DP 2026-11-28 "Agreed, do this." — a speed choice at the close for a channel the wallet opened): the
+     * cooperative close asking for a closing fee of at least `sat_per_vb`. It counts only where this wallet pays the
+     * closing fee (a channel it opened); on a channel the provider opened the provider pays and names the fee.
+     * 0 = `close_channel`.
+     */
+    close_channel_at_rate(channel_id_hex: string, sat_per_vb: number): void;
     /**
      * TEMP diagnostic: dump the close-event log — every ChannelClosed reason and
      * every coop/force close invocation, with timestamps, so the close SEQUENCE
@@ -724,6 +717,42 @@ export class LijWalletHandle {
      */
     mix_tx_status(txid: string): Promise<any>;
     /**
+     * GIVE THE MOVE UP (before the release). The new channel, never funded, is dropped. If the old channel's close
+     * was already asked for, it is not signed for the new channel and ends by the wallet's own close by force.
+     */
+    move_close_abandon(why: string): string;
+    /**
+     * BEGIN. `lsp_json` is the registry record of the provider the wallet moves to (the wallet must be connected to
+     * it: `connect_to_peer`); `old_channel_id_hex` the channel to move — one its provider opened, from engine v395
+     * on, with no payment in flight. Answers the record (`move_close_json`). The steps then go by themselves up to
+     * "saved"; the page pushes the Black start kit when that is on and calls `move_close_release`.
+     */
+    move_close_begin(lsp_json: string, old_channel_id_hex: string): string;
+    /**
+     * v399 — BEGIN, for a channel THIS WALLET opened. The wallet pays that channel's closing fee, so the fee is fixed
+     * here, in whole sats, before anything is opened or closed (`move_close_own_fee` gives the figure for a rate).
+     * The new channel's size is the wallet's balance in the old channel less this fee, to the sat; the library signs
+     * the closing transaction at this fee and no other. Everything after the begin is as in `move_close_begin`.
+     */
+    move_close_begin_own(lsp_json: string, old_channel_id_hex: string, closing_fee_sats: number): string;
+    /**
+     * The move's record — `null` when none, else `{"new_provider","new_provider_name","old_provider",
+     * "old_channel_id","amount_sats","new_channel_id","funding_script","promised_txid","promised_vout","state",
+     * "failed_why","began_unix","held_unix","live","hold_deadline_secs"}`; `state` is one of opening, named, held,
+     * signed, saved, released, done, failed.
+     */
+    move_close_json(): string;
+    /**
+     * v399: the fixed closing fee, in whole sats, for a rate in sats per virtual byte (the closing transaction is
+     * reckoned at `lij_core::move_close::OWN_CLOSE_VBYTES` virtual bytes).
+     */
+    move_close_own_fee(sat_per_vb: number): number;
+    /**
+     * RELEASE (only from "saved"): the wallet signs the closing transaction it noted — the one transaction of the
+     * move. After this the move cannot be given up.
+     */
+    move_close_release(): string;
+    /**
      * v394: the move's record for the page — `null` when none, else `{"pubkey","name","payment_hash","min_msat",
      * "set_at_ms","live","ends_at_ms","arrived_msat","refused_msat"}`. `arrived_msat` is what the engine took on the
      * move's hash; `refused_msat` is what it sent back as too little.
@@ -953,6 +982,24 @@ export class LijWalletHandle {
      * copy; LDK's protective FC is expected behavior in this state.
      */
     persist_skew_at_load(): boolean;
+    /**
+     * Step 3.6 (F4): synchronous accessor for the currently-active LSP.
+     * Returns the LSP's info as a JSON string, or None when no LSP is set.
+     *
+     * Unlike list_lsps(), this does NOT do an HTTP fetch — it reads from
+     * in-memory state under the wallet mutex, then releases the lock before
+     * returning. Safe to call from polling loops without risking the
+     * "cannot recursively acquire mutex" panic that hit Step 3.5's hot-fix
+     * when getActiveLsp() tried list_lsps() as a fallback.
+     *
+     * The frontend's getActiveLsp() helper already calls this binding; once
+     * this method ships, the LSP fields on Cards 2 and 3 will populate and
+     * the LSP relationship card on the Connection screen will render.
+     * v400 (first-provider round 1): what ties this wallet to a provider — {needs_choice, known, kept_choice,
+     * channels, active} (JSON). `needs_choice` is true only for a wallet with no kept choice, no channel and no
+     * provider in use. WALLET_BUSY when the engine cannot be asked this instant.
+     */
+    provider_choice_json(): string;
     /**
      * S30 (v197) fix-probe: explicit outbound pump. The codebase pumps
      * process_events after inbound bytes, after disconnects, and on the
@@ -1827,6 +1874,7 @@ export interface InitOutput {
     readonly lijwallethandle_check_watch_server: (a: number, b: number, c: number) => any;
     readonly lijwallethandle_claimed_payments_json: (a: number) => [number, number, number, number];
     readonly lijwallethandle_close_channel: (a: number, b: number, c: number) => [number, number];
+    readonly lijwallethandle_close_channel_at_rate: (a: number, b: number, c: number, d: number) => [number, number];
     readonly lijwallethandle_close_event_log: (a: number) => [number, number];
     readonly lijwallethandle_close_values_json: (a: number) => [number, number, number, number];
     readonly lijwallethandle_close_waits_json: (a: number) => [number, number, number, number];
@@ -1921,6 +1969,12 @@ export interface InitOutput {
     readonly lijwallethandle_mix_settle: (a: number) => any;
     readonly lijwallethandle_mix_tatara_pub: (a: number, b: bigint) => [number, number, number, number];
     readonly lijwallethandle_mix_tx_status: (a: number, b: number, c: number) => any;
+    readonly lijwallethandle_move_close_abandon: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_move_close_begin: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly lijwallethandle_move_close_begin_own: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly lijwallethandle_move_close_json: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_move_close_own_fee: (a: number, b: number) => number;
+    readonly lijwallethandle_move_close_release: (a: number) => [number, number, number, number];
     readonly lijwallethandle_move_json: (a: number) => [number, number, number, number];
     readonly lijwallethandle_move_target_clear: (a: number) => [number, number];
     readonly lijwallethandle_move_target_set: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
@@ -1961,6 +2015,7 @@ export interface InitOutput {
     readonly lijwallethandle_perf_clear: (a: number) => void;
     readonly lijwallethandle_perf_report: (a: number) => [number, number];
     readonly lijwallethandle_persist_skew_at_load: (a: number) => number;
+    readonly lijwallethandle_provider_choice_json: (a: number) => [number, number, number, number];
     readonly lijwallethandle_pump_peer: (a: number, b: number) => [number, number];
     readonly lijwallethandle_purge_force_closed_monitor: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly lijwallethandle_push_accept: (a: number, b: number, c: number) => [number, number, number, number];
@@ -2092,8 +2147,8 @@ export interface InitOutput {
     readonly wasm_bindgen__convert__closures_____invoke__h4e6bce1ec0492195: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_297: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_298: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_305: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

@@ -4171,6 +4171,13 @@ where
 
 	/// Gets the "user_id" value passed into the construction of this channel. It has no special
 	/// meaning and exists only to allow users to have a persistent identifier of a channel.
+	/// LiJ (engine v397): whether this side's closing script is set. Before a close begins that is so only for a
+	/// channel whose closing script was fixed at its opening (`commit_upfront_shutdown_pubkey`); read with
+	/// `channel_shutdown_state`. Read-only.
+	pub(crate) fn lij_holder_shutdown_script_set(&self) -> bool {
+		self.shutdown_scriptpubkey.is_some()
+	}
+
 	pub fn get_user_id(&self) -> u128 {
 		self.user_id
 	}
@@ -10192,6 +10199,17 @@ where
 	where
 		F::Target: FeeEstimator,
 	{
+		// LiJ (engine v399): a closing fee fixed before the close began — see
+		// `channelmanager::lij_fixed_close_fee`. Asked before the kept range: the fixed fee holds from the first proposal.
+		if let Some(fee) = crate::ln::channelmanager::lij_fixed_close_fee::reply(
+			crate::ln::channelmanager::lij_fixed_close_fee::get(&self.context.channel_id()),
+			self.funding.is_outbound(),
+			0,
+		) {
+			self.context.closing_fee_limits = Some((fee, fee));
+			return (fee, fee);
+		}
+
 		if let Some((min, max)) = self.context.closing_fee_limits {
 			return (min, max);
 		}
@@ -10736,6 +10754,21 @@ where
 				};
 				return Ok((closing_signed, signed_tx_shutdown))
 			};
+		}
+
+		// LiJ (engine v399): with a fixed closing fee this side signs that fee and no other. Their offer at the same
+		// fee is taken; an offer at another fee is answered with the same proposal again (the same transaction, the
+		// same signature). A counterparty that bargains in steps walks to it; `timer_check_closing_negotiation_progress`
+		// ends a bargaining that does not get there.
+		if let Some(fee) = crate::ln::channelmanager::lij_fixed_close_fee::reply(
+			crate::ln::channelmanager::lij_fixed_close_fee::get(&self.context.channel_id()),
+			self.funding.is_outbound(),
+			msg.fee_satoshis,
+		) {
+			if fee != msg.fee_satoshis {
+				log_trace!(logger, "LiJ fixed closing fee: the counterparty offered {} sat, this side stays at {} sat", msg.fee_satoshis, fee);
+			}
+			propose_fee!(fee);
 		}
 
 		if let Some(msgs::ClosingSignedFeeRange { min_fee_satoshis, max_fee_satoshis }) =

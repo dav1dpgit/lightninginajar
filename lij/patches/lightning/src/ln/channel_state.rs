@@ -447,6 +447,10 @@ pub struct ChannelDetails {
 	/// yet arrived). `value_to_self + value_to_remote + pending HTLCs = channel_value`. This is the
 	/// figure LDK reports as `last_local_balance_msat` when the channel closes. Read-only.
 	pub lij_value_to_self_msat: u64,
+	/// LiJ (engine v397): this side's closing script is set. While `channel_shutdown_state` says no close has
+	/// begun, true means the script was fixed at the channel's opening and cannot be chosen at the close.
+	/// Read-only; false when read from bytes written before this field.
+	pub lij_shutdown_script_set: bool,
 	/// True if the channel is confirmed, channel_ready messages have been exchanged, and the
 	/// channel is not currently being shut down. `channel_ready` message exchange implies the
 	/// required confirmation count has been reached (and we were connected to the peer at some
@@ -595,6 +599,7 @@ impl ChannelDetails {
 			force_close_spend_delay: funding.get_counterparty_selected_contest_delay(),
 			is_outbound: funding.is_outbound(),
 			lij_value_to_self_msat: funding.get_value_to_self_msat(),
+			lij_shutdown_script_set: context.lij_holder_shutdown_script_set(),
 			is_channel_ready: context.is_usable(),
 			is_usable: context.is_live(),
 			is_announced: context.should_announce(),
@@ -645,6 +650,7 @@ impl_writeable_tlv_based!(ChannelDetails, {
 	(45, pending_outbound_htlcs, optional_vec),
 	(47, funding_redeem_script, option),
 	(49, lij_value_to_self_msat, (default_value, 0)),
+	(51, lij_shutdown_script_set, (default_value, false)),
 	(_unused, user_channel_id, (static_value,
 		_user_channel_id_low.unwrap_or(0) as u128 | ((_user_channel_id_high.unwrap_or(0) as u128) << 64)
 	)),
@@ -741,6 +747,7 @@ mod tests {
 			force_close_spend_delay: Some(10),
 			is_outbound: true,
 			lij_value_to_self_msat: 0,
+			lij_shutdown_script_set: false,
 			is_channel_ready: false,
 			is_usable: true,
 			is_announced: false,

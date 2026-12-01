@@ -1,4 +1,4 @@
-# LDK patches — the full diff against upstream `lightning` 0.2.7 (refreshed 2026-11-27, engine v395: one new TEST file, `src/ln/lij_close_script_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, 2026-11-26, engine v394: one new TEST file, `src/ln/lij_move_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, the same day, engine v393: one read-only accessor, `lij_holder_csv()`, in `chain/channelmonitor.rs` — see (9) there, 8 lines; before that refreshed 2026-11-18, engine v376: the hunk LIJ PATCH v376 in `chain/channelmonitor.rs`, its test file and the one line that registers it — see `src/chain/channelmonitor.rs` (8) and `src/ln/lij_own_send_tests.rs` below; before that refreshed 2026-11-17, engine v375, the move from 0.2.6 to 0.2.7; the previous refresh 2026-10-15 at v347 lacked v360's `LijHtlcLeg` / `lij_htlc_legs` hunks — 88 lines)
+# LDK patches — the full diff against upstream `lightning` 0.2.7 (refreshed 2026-12-01, engine v401: TESTS ONLY — four tests appended to `src/ln/lij_close_into_tests.rs` (what the wallet lists after a move is given up; the library's rule for a channel that asks 1 confirmation and is on record above the library's newest block — three tests); no line of the library is changed; see the last section below; before that, 2026-11-29, engine v399: the closing fee fixed before the close begins, `src/ln/channelmanager.rs` and `src/ln/channel.rs`, with the TEST file `src/ln/lij_fixed_close_fee_tests.rs` — see that section below; before that, 2026-11-28, engine v397: one more READ-ONLY mark on a channel as listed, `ChannelDetails::lij_shutdown_script_set` — `src/ln/channel.rs`, `src/ln/channel_state.rs`, and one line in each of the two test/bench constructors of `src/routing/router.rs` — and one new TEST file, `src/ln/lij_close_into_tests.rs`, registered in `src/ln/mod.rs`; no line that signs, sends, routes or closes is changed; see that section below; before that, 2026-11-27, engine v395: one new TEST file, `src/ln/lij_close_script_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, 2026-11-26, engine v394: one new TEST file, `src/ln/lij_move_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, the same day, engine v393: one read-only accessor, `lij_holder_csv()`, in `chain/channelmonitor.rs` — see (9) there, 8 lines; before that refreshed 2026-11-18, engine v376: the hunk LIJ PATCH v376 in `chain/channelmonitor.rs`, its test file and the one line that registers it — see `src/chain/channelmonitor.rs` (8) and `src/ln/lij_own_send_tests.rs` below; before that refreshed 2026-11-17, engine v375, the move from 0.2.6 to 0.2.7; the previous refresh 2026-10-15 at v347 lacked v360's `LijHtlcLeg` / `lij_htlc_legs` hunks — 88 lines)
 
 The engine (`lij/lij-core`, `lij/lij-wasm`) builds against `lij/patches/lightning`, a copy of the `lightning` crate at 0.2.7 with local changes (`lij/Cargo.toml`: `lightning = { path = "patches/lightning" }`). This document is the complete diff, hunk by hunk, with the purpose of each. It supersedes the 0.0.123 edition of this file (engine ≤ v240); the engine moved to 0.2.6 at v241 (2026-09-12) and to 0.2.7 at v375 (2026-11-17: the same hunks, applied to the 0.2.7 source unchanged — no hunk rejected, the sorted change lines identical), and every hunk below is the re-port of a 0.0.123 hunk except one, the re-exposed `force_close_without_broadcasting_txn` (removed upstream in 0.1). To reproduce the diff yourself:
 
@@ -16,13 +16,15 @@ diff -u  lightning-0.2.7/Cargo.toml lij/patches/lightning/Cargo.toml
 |---|---:|---:|
 | `src/chain/chaininterface.rs` | 12 | 0 |
 | `src/chain/channelmonitor.rs` | 232 | 0 |
-| `src/ln/channel.rs` | 11 | 4 |
-| `src/ln/channel_state.rs` | 10 | 0 |
-| `src/ln/channelmanager.rs` | 32 | 6 |
-| `src/ln/lij_close_script_tests.rs` (new file, tests only — v395) | 185 | 0 |
+| `src/ln/channel.rs` | 44 | 4 |
+| `src/ln/channel_state.rs` | 17 | 0 |
+| `src/ln/channelmanager.rs` | 55 | 6 |
+| `src/ln/lij_close_into_tests.rs` (new file, tests only — v397; v401 appends four tests) | 465 | 0 |
+| `src/ln/lij_fixed_close_fee_tests.rs` (new file, tests only — v399) | 254 | 0 |
+| `src/ln/lij_close_script_tests.rs` (new file, tests only — v395; v397 adds the mark's check) | 189 | 0 |
 | `src/ln/lij_move_tests.rs` (new file, tests only — v394) | 227 | 0 |
 | `src/ln/lij_own_send_tests.rs` (new file, tests only — v376) | 207 | 0 |
-| `src/ln/mod.rs` (v376, v394 and v395: registers the three test files under `cfg(test)`) | 14 | 0 |
+| `src/ln/mod.rs` (v376, v394, v395, v397 and v399: registers the five test files under `cfg(test)`) | 22 | 0 |
 | `src/ln/outbound_payment.rs` | 2 | 2 |
 | `src/ln/peer_handler.rs` | 1 | 1 |
 | `src/offers/flow.rs` | 2 | 2 |
@@ -31,11 +33,11 @@ diff -u  lightning-0.2.7/Cargo.toml lij/patches/lightning/Cargo.toml
 | `src/offers/refund.rs` | 5 | 5 |
 | `src/onion_message/dns_resolution.rs` | 1 | 1 |
 | `src/routing/gossip.rs` | 10 | 10 |
-| `src/routing/router.rs` | 2 | 1 |
+| `src/routing/router.rs` | 3 | 1 |
 | `src/util/sweep.rs` | 11 | 0 |
 | `src/util/time.rs` | 50 | 1 |
 | `Cargo.toml` | 4 | 0 |
-| **total, 21 files** | **1023** | **38** |
+| **total, 23 files** | **1818** | **38** |
 
 Two kinds of change. (a) **Behavioural** — five files: `chain/chaininterface.rs`, `chain/channelmonitor.rs`, `ln/channel.rs`, `ln/channelmanager.rs`, `util/sweep.rs`; plus one **read-only field** (engine v269, 2026-09-21): `ln/channel_state.rs` adds `ChannelDetails::lij_value_to_self_msat`, LDK's own `value_to_self_msat` carried out unchanged (TLV 49, odd, default 0), and `routing/router.rs` sets it to 0 in two test/bench constructors. Each is read-only or narrows LDK's behaviour toward not broadcasting; none touches signing, key derivation, routing or gossip. One of them, since engine v376, is about HTLC handling: `chain/channelmonitor.rs` (8) changes WHEN the wallet goes on-chain over an HTLC it sent itself (3 blocks past its expiry → 4,032) — it delays a broadcast and adds none; the two v376 files under `ln/` are tests and compile into no build of the engine. (b) **Wall-clock substitutions** — `SystemTime` / `Instant` do not exist on `wasm32-unknown-unknown`, so every wall-clock call in the crate goes through `util/time.rs` (`lij_now`, `lij_since_epoch`, a browser-clock `Instant`), which reads `js_sys::Date` on wasm32 and the standard clock on every other target. Ten files carry only these substitutions; native builds are unchanged in behaviour. (The 0.0.123 edition had the same two kinds; 0.2.6 calls the clock in more places, which is why the file list grew.)
 
@@ -1409,3 +1411,123 @@ The wasm32-only `js-sys` dependency the shims read the browser clock through.
 +[target."cfg(target_arch = \"wasm32\")".dependencies.js-sys]
 +version = "0.3"
 ```
+
+## `src/ln/channel.rs`, `src/ln/channel_state.rs`, `src/routing/router.rs` (engine v397 — one read-only mark) and `src/ln/lij_close_into_tests.rs`, `src/ln/mod.rs` (tests only)
+
+**The mark.** From engine v395 a channel's closing address is chosen at the close, not fixed at the opening. A channel opened before v395 keeps the address fixed at its opening for life, and the engine has to tell the two apart: such a channel cannot be moved by way 2 of a change of provider (its close cannot pay a new channel), and the wallet shows which kind a channel is. LDK holds the fact (`ChannelContext::shutdown_scriptpubkey`: set at the opening only when the address was fixed there, otherwise when a close begins) and does not list it. One getter on the channel's context and one field on `ChannelDetails` carry it out, read-only, as `lij_value_to_self_msat` was carried out at engine v269: TLV 51 (odd), default `false`. Read together with `channel_shutdown_state`: while no close has begun, `true` means "fixed at the opening". Nothing reads it inside the library. `lij_close_script_tests.rs` (v395) checks it in its five cases: true only where the address was fixed at the opening (+4 lines there).
+
+```diff
+--- lightning-0.2.7/src/ln/channel.rs
++++ lij/patches/lightning/src/ln/channel.rs
+@@ impl<SP: Deref> ChannelContext<SP>
++	/// LiJ (engine v397): whether this side's closing script is set. Before a close begins that is so only for a
++	/// channel whose closing script was fixed at its opening (`commit_upfront_shutdown_pubkey`); read with
++	/// `channel_shutdown_state`. Read-only.
++	pub(crate) fn lij_holder_shutdown_script_set(&self) -> bool {
++		self.shutdown_scriptpubkey.is_some()
++	}
++
+ 	pub fn get_user_id(&self) -> u128 {
+--- lightning-0.2.7/src/ln/channel_state.rs
++++ lij/patches/lightning/src/ln/channel_state.rs
+@@ pub struct ChannelDetails
+ 	pub lij_value_to_self_msat: u64,
++	/// LiJ (engine v397): this side's closing script is set. While `channel_shutdown_state` says no close has
++	/// begun, true means the script was fixed at the channel's opening and cannot be chosen at the close.
++	/// Read-only; false when read from bytes written before this field.
++	pub lij_shutdown_script_set: bool,
+@@ ChannelDetails::from_channel
+ 			lij_value_to_self_msat: funding.get_value_to_self_msat(),
++			lij_shutdown_script_set: context.lij_holder_shutdown_script_set(),
+@@ impl_writeable_tlv_based!(ChannelDetails
+ 	(49, lij_value_to_self_msat, (default_value, 0)),
++	(51, lij_shutdown_script_set, (default_value, false)),
+@@ (the file's own test constructor)
+ 			lij_value_to_self_msat: 0,
++			lij_shutdown_script_set: false,
+--- lightning-0.2.7/src/routing/router.rs
++++ lij/patches/lightning/src/routing/router.rs
+@@ (two test/bench constructors: one gets the field on a line of its own, the other inline on the line that already carries lij_value_to_self_msat)
++			lij_shutdown_script_set: false,
+```
+
+**The tests** (`lij_close_into_tests.rs`, 276 lines, compiled only under `cfg(test)`; NO line of the library is changed for them). Way 2 of a change of provider (docs/design/balance-transfer/balance-transfer-r4.md, -r5.md): the old channel's cooperative close pays the new channel's funding script, so the closing transaction is the new channel's funding transaction. Three nodes — the wallet, the provider it leaves, the provider it goes to.
+
+- `lij_close_into_the_new_channel` — the six steps with no library line changed: the wallet's signer withholds its closing signature at first sight of the transaction (the hold); the output that pays the new channel's script is handed to the new channel as its funding (`unsafe_manual_funding_transaction_generated`); the new provider signs; the signature is released (`signer_unblocked`); both sides publish the promised transaction; after one confirmation a payment crosses the new channel.
+- `lij_close_into_held_too_long_ends_by_the_wallets_own_close_by_force` — a signature held past the library's own patience (two timer ticks, `timer_check_closing_negotiation_progress`) ends in the wallet's own close by force; nothing is paid to the new channel's script.
+
+```diff
+--- lightning-0.2.7/src/ln/mod.rs
++++ lij/patches/lightning/src/ln/mod.rs
++#[cfg(test)]
++#[allow(unused_mut)]
++mod lij_close_into_tests;
+```
+
+These tests run by hand against the copy (`cargo test --features unsafe_revoked_tx_signing --lib lij_`); the engine's CI builds the copy and does not run its tests.
+
+## `src/ln/channelmanager.rs`, `src/ln/channel.rs` (engine v399 — the closing fee fixed before the close begins) and `src/ln/lij_fixed_close_fee_tests.rs`, `src/ln/mod.rs` (tests only)
+
+**Why.** Where the wallet opened a channel it pays that channel's closing fee out of its own closing output. In a change of provider by way 2 that output funds the wallet's new channel, and a channel is opened for an exact amount before the close is asked for. So the fee has to be known first, and the wallet must sign the close at that fee and at no other. Upstream bargains: it takes a counter-offer inside its range (another transaction, another amount) and closes by force on one outside it.
+
+**What the other side does** (read in the public LND code at the tag v0.21.8-beta, `lnwallet/chancloser/chancloser.go` 891–1010 and 1289–1395; the boxes' patched branch was not read). Where LND did not open the channel it answers the opener's first offer with its own ideal fee unless the two are equal, sends no fee range, and from then on takes any offer within 30 per cent of its last one or moves its own offer 10 per cent toward the peer's. A wallet that answers each counter-offer with the same proposal is met after some rounds.
+
+**The rule.** A registry in memory, channel id → fee in whole sats, filled by the engine. `Channel` asks it in two places, and only where this side opened the channel. The engine keeps the fee in its own record and gives it back to the registry before any message is handled after a restart. Upstream's limit stays: a closing negotiation that has not finished within two timer ticks ends by this side's close by force (`closing_signed_in_flight` is never reset by a message).
+
+```diff
+--- lightning-0.2.7/src/ln/channelmanager.rs
++++ lij/patches/lightning/src/ln/channelmanager.rs
+@@ (after `pub mod lij_no_broadcast`)
++pub mod lij_fixed_close_fee {
++	use crate::ln::types::ChannelId;
++	use std::collections::HashMap;
++	use std::sync::Mutex;
++	static MAP: Mutex<Option<HashMap<ChannelId, u64>>> = Mutex::new(None);
++	pub fn insert(id: &ChannelId, fee_sats: u64) { MAP.lock().unwrap().get_or_insert_with(HashMap::new).insert(*id, fee_sats); }
++	pub fn remove(id: &ChannelId) { if let Some(m) = MAP.lock().unwrap().as_mut() { m.remove(id); } }
++	pub fn get(id: &ChannelId) -> Option<u64> { MAP.lock().unwrap().as_ref().and_then(|m| m.get(id).copied()) }
++	pub fn reply(fixed: Option<u64>, is_outbound: bool, _their_fee_sats: u64) -> Option<u64> { if is_outbound { fixed } else { None } }
++}
+--- lightning-0.2.7/src/ln/channel.rs
++++ lij/patches/lightning/src/ln/channel.rs
+@@ fn calculate_closing_fee_limits
++		if let Some(fee) = crate::ln::channelmanager::lij_fixed_close_fee::reply(
++			crate::ln::channelmanager::lij_fixed_close_fee::get(&self.context.channel_id()),
++			self.funding.is_outbound(),
++			0,
++		) {
++			self.context.closing_fee_limits = Some((fee, fee));
++			return (fee, fee);
++		}
++
+ 		if let Some((min, max)) = self.context.closing_fee_limits {
+@@ pub fn closing_signed (after `macro_rules! propose_fee`, before the fee-range and the old-style branches)
++		if let Some(fee) = crate::ln::channelmanager::lij_fixed_close_fee::reply(
++			crate::ln::channelmanager::lij_fixed_close_fee::get(&self.context.channel_id()),
++			self.funding.is_outbound(),
++			msg.fee_satoshis,
++		) {
++			if fee != msg.fee_satoshis {
++				log_trace!(logger, "LiJ fixed closing fee: the counterparty offered {} sat, this side stays at {} sat", msg.fee_satoshis, fee);
++			}
++			propose_fee!(fee);
++		}
+```
+
+**Tests** (`lij_fixed_close_fee_tests.rs`, run by hand on the outside copy with `--lib lij_`; CI does not run the library copy's tests): the fixed fee is the fee of the close and the wallet's output is its balance less that fee to the sat; the fee stays when the other side offers another (the same fee, the same signature, nothing published, the channel kept — and two timer ticks still end it); a fee registered for a channel the other side opened changes nothing; the rule itself. The registry is one for a whole test run and both nodes of a test read it, so each test has a channel size of its own and the third registers the fee only while the wallet handles the provider's offer. **Not run against LND.**
+
+## `src/ln/lij_close_into_tests.rs` (engine v401 — tests only, four appended)
+
+No line of the library is changed. The file grows from 276 to 465 lines; it is compiled only under `cfg(test)`.
+
+**`lij_close_into_given_up_what_the_wallet_lists`.** A move by way 2 that is given up before the old channel's close is signed: what the wallet's channel list holds afterwards — the old channel as it was, and no channel for the opening that was dropped.
+
+**The 1-confirmation rule, three tests.** The library closes an open channel by force — "Funding transaction was un-confirmed. Locked at 1 confs, now have 0 confs." — when it re-checks the channel at a block below the block its funding is on record in. It re-checks at every new tip (`best_block_updated`), and for every channel at its newest block whenever a confirmation in a lower block is given (`transactions_confirmed` below the newest block). A channel that asks 1 confirmation is open the moment its funding is on record. So a funding given to the library in a block ABOVE its newest block is open at once and is closed by the next re-check at a lower block:
+
+- `lij_one_conf_channel_recorded_above_the_newest_block_is_closed_by_an_older_confirmation_replayed` — a confirmation of a transaction that has nothing to do with the channel, in a block below the newest one, closes it; the wallet's commitment transaction is published;
+- `lij_one_conf_channel_recorded_above_the_newest_block_is_closed_by_a_tip_that_is_behind` — a tip one block below the funding's block closes it;
+- `lij_one_conf_channel_given_its_block_first_stays_open` — given the block first and then the transaction, the same channel stays open through both.
+
+This is why the engine never hands the library a funding above the library's newest block: the provider's lane gives the block first and holds a confirmation above its tip (engine v231), and from engine v401 the independent lane does not hand over a funding above the library's newest block at all — it waits (`lij-core/src/chain_coordinator.rs`, `ingest_independent_confirmation`; the event `FundingHeldAboveBest`). The independent lane gives the library no block number.
+
+The tests are run by hand on a copy of the library outside the build (`cargo test --features unsafe_revoked_tx_signing --lib lij_`); CI does not run the library copy's tests.

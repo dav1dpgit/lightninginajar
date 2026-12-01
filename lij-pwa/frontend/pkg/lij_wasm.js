@@ -37,18 +37,6 @@ export class LijWalletHandle {
         }
     }
     /**
-     * Step 3.6 (F4): synchronous accessor for the currently-active LSP.
-     * Returns the LSP's info as a JSON string, or None when no LSP is set.
-     *
-     * Unlike list_lsps(), this does NOT do an HTTP fetch — it reads from
-     * in-memory state under the wallet mutex, then releases the lock before
-     * returning. Safe to call from polling loops without risking the
-     * "cannot recursively acquire mutex" panic that hit Step 3.5's hot-fix
-     * when getActiveLsp() tried list_lsps() as a fallback.
-     *
-     * The frontend's getActiveLsp() helper already calls this binding; once
-     * this method ships, the LSP fields on Cards 2 and 3 will populate and
-     * the LSP relationship card on the Connection screen will render.
      * @returns {string | undefined}
      */
     active_lsp_json() {
@@ -495,6 +483,22 @@ export class LijWalletHandle {
         const ptr0 = passStringToWasm0(channel_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.lijwallethandle_close_channel(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * v397 (DP 2026-11-28 "Agreed, do this." — a speed choice at the close for a channel the wallet opened): the
+     * cooperative close asking for a closing fee of at least `sat_per_vb`. It counts only where this wallet pays the
+     * closing fee (a channel it opened); on a channel the provider opened the provider pays and names the fee.
+     * 0 = `close_channel`.
+     * @param {string} channel_id_hex
+     * @param {number} sat_per_vb
+     */
+    close_channel_at_rate(channel_id_hex, sat_per_vb) {
+        const ptr0 = passStringToWasm0(channel_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_close_channel_at_rate(this.__wbg_ptr, ptr0, len0, sat_per_vb);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -2528,6 +2532,153 @@ export class LijWalletHandle {
         return ret;
     }
     /**
+     * GIVE THE MOVE UP (before the release). The new channel, never funded, is dropped. If the old channel's close
+     * was already asked for, it is not signed for the new channel and ends by the wallet's own close by force.
+     * @param {string} why
+     * @returns {string}
+     */
+    move_close_abandon(why) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(why, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_move_close_abandon(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * BEGIN. `lsp_json` is the registry record of the provider the wallet moves to (the wallet must be connected to
+     * it: `connect_to_peer`); `old_channel_id_hex` the channel to move — one its provider opened, from engine v395
+     * on, with no payment in flight. Answers the record (`move_close_json`). The steps then go by themselves up to
+     * "saved"; the page pushes the Black start kit when that is on and calls `move_close_release`.
+     * @param {string} lsp_json
+     * @param {string} old_channel_id_hex
+     * @returns {string}
+     */
+    move_close_begin(lsp_json, old_channel_id_hex) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(lsp_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(old_channel_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_move_close_begin(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * v399 — BEGIN, for a channel THIS WALLET opened. The wallet pays that channel's closing fee, so the fee is fixed
+     * here, in whole sats, before anything is opened or closed (`move_close_own_fee` gives the figure for a rate).
+     * The new channel's size is the wallet's balance in the old channel less this fee, to the sat; the library signs
+     * the closing transaction at this fee and no other. Everything after the begin is as in `move_close_begin`.
+     * @param {string} lsp_json
+     * @param {string} old_channel_id_hex
+     * @param {number} closing_fee_sats
+     * @returns {string}
+     */
+    move_close_begin_own(lsp_json, old_channel_id_hex, closing_fee_sats) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(lsp_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(old_channel_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_move_close_begin_own(this.__wbg_ptr, ptr0, len0, ptr1, len1, closing_fee_sats);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * The move's record — `null` when none, else `{"new_provider","new_provider_name","old_provider",
+     * "old_channel_id","amount_sats","new_channel_id","funding_script","promised_txid","promised_vout","state",
+     * "failed_why","began_unix","held_unix","live","hold_deadline_secs"}`; `state` is one of opening, named, held,
+     * signed, saved, released, done, failed.
+     * @returns {string}
+     */
+    move_close_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_move_close_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * v399: the fixed closing fee, in whole sats, for a rate in sats per virtual byte (the closing transaction is
+     * reckoned at `lij_core::move_close::OWN_CLOSE_VBYTES` virtual bytes).
+     * @param {number} sat_per_vb
+     * @returns {number}
+     */
+    move_close_own_fee(sat_per_vb) {
+        const ret = wasm.lijwallethandle_move_close_own_fee(this.__wbg_ptr, sat_per_vb);
+        return ret >>> 0;
+    }
+    /**
+     * RELEASE (only from "saved"): the wallet signs the closing transaction it noted — the one transaction of the
+     * move. After this the move cannot be given up.
+     * @returns {string}
+     */
+    move_close_release() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_move_close_release(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * v394: the move's record for the page — `null` when none, else `{"pubkey","name","payment_hash","min_msat",
      * "set_at_ms","live","ends_at_ms","arrived_msat","refused_msat"}`. `arrived_msat` is what the engine took on the
      * move's hash; `refused_msat` is what it sent back as too little.
@@ -3341,6 +3492,42 @@ export class LijWalletHandle {
     persist_skew_at_load() {
         const ret = wasm.lijwallethandle_persist_skew_at_load(this.__wbg_ptr);
         return ret !== 0;
+    }
+    /**
+     * Step 3.6 (F4): synchronous accessor for the currently-active LSP.
+     * Returns the LSP's info as a JSON string, or None when no LSP is set.
+     *
+     * Unlike list_lsps(), this does NOT do an HTTP fetch — it reads from
+     * in-memory state under the wallet mutex, then releases the lock before
+     * returning. Safe to call from polling loops without risking the
+     * "cannot recursively acquire mutex" panic that hit Step 3.5's hot-fix
+     * when getActiveLsp() tried list_lsps() as a fallback.
+     *
+     * The frontend's getActiveLsp() helper already calls this binding; once
+     * this method ships, the LSP fields on Cards 2 and 3 will populate and
+     * the LSP relationship card on the Connection screen will render.
+     * v400 (first-provider round 1): what ties this wallet to a provider — {needs_choice, known, kept_choice,
+     * channels, active} (JSON). `needs_choice` is true only for a wallet with no kept choice, no channel and no
+     * provider in use. WALLET_BUSY when the engine cannot be asked this instant.
+     * @returns {string}
+     */
+    provider_choice_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_provider_choice_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * S30 (v197) fix-probe: explicit outbound pump. The codebase pumps
@@ -6715,7 +6902,7 @@ function __wbg_get_imports() {
             console.warn(arg0, arg1, arg2, arg3);
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2725, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2732, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed);
             return ret;
         },
@@ -6726,16 +6913,16 @@ function __wbg_get_imports() {
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("ErrorEvent")], shim_idx: 9, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_297);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_305);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 9, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_298);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2429, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2432, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f);
             return ret;
         },
@@ -6778,12 +6965,12 @@ function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4(arg0, arg
     wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_297(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_297(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_305(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_305(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_298(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_298(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed(arg0, arg1, arg2) {

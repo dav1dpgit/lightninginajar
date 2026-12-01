@@ -117,6 +117,23 @@ pub struct ClosedChannelRecord {
     /// walk never sees it and no ChannelOpen row exists. None for records written before v334.
     #[serde(default)]
     pub pool_funded: Option<bool>,
+    /// v397 (way 2 of a change of provider): the closing transaction of the channel with the provider left funded
+    /// this channel. None for records written before v397.
+    #[serde(default)]
+    pub move_funded: Option<bool>,
+    /// v397 (way 2): this channel's cooperative close paid the wallet's balance into that channel (hex id) — its
+    /// closing transaction is that channel's funding transaction, and nothing returned on-chain.
+    #[serde(default)]
+    pub moved_into: Option<String>,
+    /// v397 (DP 2026-11-28 15:29 "The four additions are good"): how this side's closing address came to be — true: it
+    /// was fixed when the channel was opened (a channel from before engine v395); false: it was chosen when the close
+    /// began. None: not known (a record from before v397, or a channel never listed while it lived).
+    #[serde(default)]
+    pub close_address_fixed_at_open: Option<bool>,
+    /// v397: the receive number of the address the close paid (m/84h/…/0/N), learned when the wallet's on-chain scan
+    /// holds the closing transaction's coin.
+    #[serde(default)]
+    pub close_address_index: Option<u32>,
     /// v334: the block the funding was in, as last listed while the channel lived (the short channel id's height) —
     /// the line's place among the payments once the channel is gone. None when never confirmed while listed.
     #[serde(default)]
@@ -371,6 +388,25 @@ impl ClosedChannelLog {
         Ok(changed)
     }
 
+    /// v397 (DP 2026-11-28 15:29 "The four additions are good" — the first): THE RECORD FOLLOWS THE COIN SCAN. The
+    /// record's "the close is in a block" was set only by the closed-channel watcher, on its own turn; the wallet's
+    /// on-chain list reads the coin scan. For a while the two disagreed: the coin was in a block and CHANNELS still said
+    /// "confirming…". After every scan, a record whose closing transaction paid a coin the scan holds IN A BLOCK is
+    /// marked confirmed at once, and learns the receive number of the address it paid. `coins`: (txid, receive number,
+    /// block height) of the scan's coins on the receive branch. Answers how many records changed.
+    pub fn follow_the_scan(&self, coins: &[(String, u32, u32)]) -> LijResult<usize> {
+        let mut changed = 0usize;
+        for r in self.list()? {
+            let Some(t) = r.closing_txid_hex.as_deref() else { continue };
+            let Some((_, index, _)) = coins.iter().find(|(txid, _, height)| *height > 0 && txid.eq_ignore_ascii_case(t)) else { continue };
+            if r.closing_confirmed && r.close_address_index == Some(*index) { continue; }
+            let index = *index;
+            self.update_by_channel_id(&r.channel_id_hex, |x| { x.closing_confirmed = true; x.close_address_index = Some(index); })?;
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
     pub fn update_by_channel_id(
         &self,
         channel_id_hex: &str,
@@ -447,6 +483,10 @@ mod tests {
             owned_backfill_done: false,
             owned_backfill_ver: None,
             pool_funded: None,
+            move_funded: None,
+            moved_into: None,
+            close_address_fixed_at_open: None,
+            close_address_index: None,
             funding_height: None,
             funding_txo_hex: Some("c".repeat(64) + ":0"),
             closing_txid_hex: None,
@@ -471,6 +511,35 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// v397: the record follows the coin scan — a close whose coin the scan holds in a block is confirmed at once and
+    /// learns its address number; a coin not yet in a block changes nothing; a record of another transaction (a close by
+    /// force: its coin comes by a sweep with another id) is left to the watcher.
+    #[test]
+    fn v397_the_record_follows_the_coin_scan() {
+        let storage: Arc<dyn LijStorage> = Arc::new(MemoryStorage::new());
+        let log = ClosedChannelLog::new(storage);
+        let mut a = sample_record(); a.channel_id_hex = "a".repeat(64); a.closing_txid_hex = Some("11".repeat(32)); a.closing_confirmed = false;
+        let mut b = sample_record(); b.channel_id_hex = "b".repeat(64); b.closing_txid_hex = Some("22".repeat(32)); b.closing_confirmed = false;
+        let mut c = sample_record(); c.channel_id_hex = "c".repeat(64); c.closing_txid_hex = Some("33".repeat(32)); c.closing_confirmed = false;
+        let mut d = sample_record(); d.channel_id_hex = "d".repeat(64); d.closing_txid_hex = None; d.closing_confirmed = false;
+        for r in [a, b, c, d] { log.append(r).unwrap(); }
+        // the scan: A's coin in block 900,000 at receive number 41 (the id in upper case, as some explorers give it);
+        // B's coin seen but in no block; nothing of C's or D's
+        let coins = vec![("11".repeat(32).to_uppercase(), 41u32, 900_000u32), ("22".repeat(32), 42, 0), ("99".repeat(32), 7, 899_000)];
+        assert_eq!(log.follow_the_scan(&coins).unwrap(), 1);
+        let by = |id: &str| log.list().unwrap().into_iter().find(|r| r.channel_id_hex == id.repeat(64)).unwrap();
+        assert_eq!((by("a").closing_confirmed, by("a").close_address_index), (true, Some(41)));
+        assert_eq!((by("b").closing_confirmed, by("b").close_address_index), (false, None), "seen, not in a block: still waiting");
+        assert_eq!((by("c").closing_confirmed, by("d").closing_confirmed), (false, false));
+        assert_eq!(log.follow_the_scan(&coins).unwrap(), 0, "a second scan with nothing new changes nothing");
+        // B's coin reaches a block
+        assert_eq!(log.follow_the_scan(&[("22".repeat(32), 42, 900_001)]).unwrap(), 1);
+        assert_eq!((by("b").closing_confirmed, by("b").close_address_index), (true, Some(42)));
+        // a record written before v397 reads back with the two new facts unknown
+        let old: ClosedChannelRecord = serde_json::from_value({ let mut v = serde_json::to_value(sample_record()).unwrap(); v.as_object_mut().unwrap().remove("close_address_fixed_at_open"); v.as_object_mut().unwrap().remove("close_address_index"); v.as_object_mut().unwrap().remove("moved_into"); v.as_object_mut().unwrap().remove("move_funded"); v }).unwrap();
+        assert_eq!((old.close_address_fixed_at_open, old.close_address_index, old.moved_into, old.move_funded), (None, None, None, None));
+    }
+
     #[test]
     fn append_and_read_roundtrip() {
         let storage: Arc<dyn LijStorage> = Arc::new(MemoryStorage::new());

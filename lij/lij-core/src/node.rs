@@ -585,6 +585,9 @@ pub struct LijNode {
     /// v334: the funding's block height per channel id hex as last listed (from the short channel id) — written into
     /// the closed-channel record at ChannelClosed, when the channel is gone from list_channels.
     chan_funding_heights: Arc<Mutex<std::collections::HashMap<String, u32>>>,
+    /// v397: for every listed channel not yet closing, whether this side's closing address was fixed at the opening —
+    /// kept for the channel's closed record (the fact is gone from the library once a close begins).
+    chan_close_addr_fixed: Arc<Mutex<std::collections::HashMap<String, bool>>>,
     /// v267 (S47, DP): self-funded opens whose funding tx could not be built this session —
     /// `(temp channel id hex, channel value sats, reason, ms)`. The page's open-retry loop reads
     /// them to stop retrying an open that will fail the same way again, and to clear its
@@ -1153,6 +1156,7 @@ impl LijNode {
             sent_parts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             chan_reserves: Arc::new(Mutex::new(std::collections::HashMap::new())),
             chan_funding_heights: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            chan_close_addr_fixed: Arc::new(Mutex::new(std::collections::HashMap::new())),
             open_failures: Arc::new(Mutex::new(Vec::new())),
             pool_channels: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pool_drops: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -1557,6 +1561,18 @@ impl LijNode {
             channel_manager.list_channels().len()
         );
 
+        // v399: a move by way 2 of a channel this wallet opened — the library holds its fixed closing fee again BEFORE
+        // any message of that channel is handled (the library's registry is in memory only; the record is the wallet's)
+        if let Some(m) = crate::move_close::load(&*storage) {
+            use crate::move_close::State;
+            if let (Some(fee), Ok(id)) = (m.closing_fee_sats, parse_channel_id_hex(&m.old_channel_id)) {
+                if matches!(m.state, State::Named | State::Held | State::Signed | State::Saved | State::Released) {
+                    lightning::ln::channelmanager::lij_fixed_close_fee::insert(&id, fee);
+                    log::info!("[move-close] the library holds the fixed closing fee again after a reload: {fee} sats for channel {}", m.old_channel_id);
+                }
+            }
+        }
+
         let chain_coordinator = Arc::new(Mutex::new(
             crate::chain_coordinator::ChainCoordinator::new(
                 0,
@@ -1599,6 +1615,7 @@ impl LijNode {
             sent_parts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             chan_reserves: Arc::new(Mutex::new(std::collections::HashMap::new())),
             chan_funding_heights: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            chan_close_addr_fixed: Arc::new(Mutex::new(std::collections::HashMap::new())),
             open_failures: Arc::new(Mutex::new(Vec::new())),
             pool_channels: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pool_drops: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -2229,6 +2246,12 @@ impl LijNode {
             Some(t) if crate::move_target::is_target(Some(&t), &hex::encode(details.counterparty.node_id.serialize())) => t.info.endpoint.clone(),
             _ => endpoint,
         };
+        // v397 (way 2): the same for the channel the old channel's close paid for — its record goes to the provider the
+        // wallet moved to, whether or not the page has made that provider the one in use yet
+        let endpoint = match crate::move_close::load(&*self.storage).into_iter().chain(crate::move_close::load_past(&*self.storage)).find(|m| m.new_provider.pubkey.eq_ignore_ascii_case(&hex::encode(details.counterparty.node_id.serialize()))) {
+            Some(m) => m.new_provider.endpoint.clone(),   // v398: the move in hand, or one that waits for its confirmation
+            None => endpoint,
+        };
 
         // commit_type from negotiated channel_type. Anchors (either flavor) = ANCHORS;
         // else legacy static_remote_key. Mirrors the LSP-side hardcoded "ANCHORS"
@@ -2486,7 +2509,15 @@ impl LijNode {
                         | lightning::events::PaymentPurpose::Bolt12OfferPayment { payment_preimage: Some(preimage), .. }
                         | lightning::events::PaymentPurpose::Bolt12RefundPayment { payment_preimage: Some(preimage), .. }
                         | lightning::events::PaymentPurpose::SpontaneousPayment(preimage) => {
-                            preimages_to_claim.lock().unwrap().push(preimage);
+                            // v397 (way 2): while the old channel's closing transaction is being made the wallet's balance
+                            // in it must not change by a sat — the new channel is opened for exactly that amount. A
+                            // payment that arrives then goes back; its sender can send it again a moment later.
+                            if self.move_close_freezes_receiving() {
+                                log::warn!("[move-close] a payment of {amount_msat} msat arrived while the move's closing transaction is being made — it is sent back");
+                                hashes_to_fail.lock().unwrap().push(payment_hash);
+                            } else {
+                                preimages_to_claim.lock().unwrap().push(preimage);
+                            }
                         }
                         _ => {
                             // v195 (S30): LNURLp held-claim pool — for_hash
@@ -2525,7 +2556,9 @@ impl LijNode {
                                 },
                                 None => false,
                             };
-                            if move_too_little {
+                            let move_close_frozen = self.move_close_freezes_receiving();   // v397 (way 2): as above
+                            if move_close_frozen { log::warn!("[move-close] a payment of {amount_msat} msat arrived while the move's closing transaction is being made — it is sent back"); }
+                            if move_too_little || move_close_frozen {
                                 hashes_to_fail.lock().unwrap().push(payment_hash);
                             } else if let Some(pre_hex) = pool.remove(&hash_hex) {
                                 match hex::decode(&pre_hex) {
@@ -3197,6 +3230,13 @@ impl LijNode {
                             our_owned_msat_at_close: last_local_balance_msat,   // v277: the books' one figure for this close
                             owned_backfill_done: false,   // v278: "done" means a backfill produced the value; the event's figure is never redone
                             owned_backfill_ver: None,
+                            moved_into: crate::move_close::load(&*self.storage)
+                                .filter(|m| m.old_channel_id.eq_ignore_ascii_case(&channel_id_hex) && matches!(kind, CloseKind::Cooperative)
+                                    && matches!(m.state, crate::move_close::State::Released | crate::move_close::State::Done))
+                                .and_then(|m| m.new_channel_id),   // v397: way 2 — this close paid the wallet's balance into that channel; nothing returned on-chain
+                            close_address_fixed_at_open: self.chan_close_addr_fixed.lock().ok().and_then(|m| m.get(&channel_id_hex).cloned()),   // v397: fixed at the opening, or chosen at the close
+                            close_address_index: None,   // v397: learned when the on-chain scan holds the close's coin (follow_the_scan)
+                            move_funded: Some((user_channel_id & UCID_MOVE_FUNDED_BIT) != 0),   // v397: way 2 — the closing transaction of the channel with the provider left funded it
                             pool_funded: Some((user_channel_id & UCID_POOL_FUNDED_BIT) != 0),   // v334: a Mix pool's exit funded it — RECENT's "moved to Lightning" line outlives the pool record
                             funding_height: self.chan_funding_heights.lock().ok().and_then(|m| m.get(&channel_id_hex).cloned()),   // v334
                         };
@@ -3512,6 +3552,7 @@ impl LijNode {
         // registrations to the LSP. Both are sync — no spawn_local needed.
         self.cooperative_bridge.process_inbound_tick(tick_count);
         self.jit_abandons_tick();   // v363: the provider's "that channel was never funded" — judged by THE RULE, then acted on
+        self.move_close_tick();   // v397: way 2 — the move's record goes one step on when its condition is met
         self.cooperative_bridge.process_new_registrations_tick();
 
         // Phase 3.7.L: Sync the chain coordinator's bridge_observed_tip from
@@ -4549,9 +4590,20 @@ impl LijNode {
                                             "live funding heal: bridge FundingTxConfirmed missing for {} (merkle pos {})",
                                             txid_str, pos
                                         ),
+                                        // v401 (S73): a funding. Above the library's newest block it waits (the
+                                        // coordinator's rule); this heal comes round again every 30 ticks.
+                                        opens_channel: true,
+                                        library_best: Some(cm_arc.current_best_block().height),
                                     },
                                 )
                             };
+                            if action.is_none() {
+                                log::info!(
+                                    "[funding_heal] pending funding {} at height {} pos {} -- not handed over now (already on record, or above the library's newest block {})",
+                                    txid_str, height, pos, cm_arc.current_best_block().height
+                                );
+                                continue;
+                            }
                             log::info!(
                                 "[funding_heal] independent confirmation for pending funding {} at height {} pos {} — routing to LDK",
                                 txid_str, height, pos
@@ -4689,18 +4741,32 @@ impl LijNode {
     /// pool bit and a fresh nonce (a new channel per attempt, §6.3.5). Answers the nonce; the funding script comes with
     /// FundingGenerationReady (`pool_channel_json`).
     pub fn open_pool_channel(&self, amount_sats: u64) -> LijResult<u32> {
+        let lsp = self.active_lsp().ok_or_else(|| LijError::Lsp("No active LSP — select one first".into()))?;
+        let pubkey = lsp.info.pubkey.clone();
+        self.open_outside_funded_channel(&pubkey, amount_sats, 0)
+    }
+
+    /// v397: the opening itself, for any connected peer — the provider in use (a Mix pool's exit funds the channel) or
+    /// the provider the wallet moves to by way 2 (the old channel's closing transaction funds it; `extra_bits` then
+    /// carries UCID_MOVE_FUNDED_BIT). The same channel in every other respect.
+    fn open_outside_funded_channel(&self, peer_pubkey_hex: &str, amount_sats: u64, extra_bits: u128) -> LijResult<u32> {
+        let nonce = self.open_outside_funded_channel_inner(peer_pubkey_hex, amount_sats, extra_bits)?;
+        if extra_bits & UCID_MOVE_FUNDED_BIT != 0 { MOVE_NONCE_THIS_RUN.store(nonce, std::sync::atomic::Ordering::Relaxed); }
+        Ok(nonce)
+    }
+
+    fn open_outside_funded_channel_inner(&self, peer_pubkey_hex: &str, amount_sats: u64, extra_bits: u128) -> LijResult<u32> {
         use std::sync::atomic::{AtomicU32, Ordering};
         static POOL_NONCE: AtomicU32 = AtomicU32::new(1);
         let cm = self.channel_manager.as_ref().ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
-        let lsp = self.active_lsp().ok_or_else(|| LijError::Lsp("No active LSP — select one first".into()))?;
-        let lsp_pubkey = <bitcoin::secp256k1::PublicKey as std::str::FromStr>::from_str(&lsp.info.pubkey)
-            .map_err(|e| LijError::Lsp(format!("bad LSP pubkey {}: {e}", lsp.info.pubkey)))?;
-        let connected = self.list_peers()?.iter().any(|p| p.eq_ignore_ascii_case(&lsp.info.pubkey));
+        let lsp_pubkey = <bitcoin::secp256k1::PublicKey as std::str::FromStr>::from_str(peer_pubkey_hex)
+            .map_err(|e| LijError::Lsp(format!("bad LSP pubkey {peer_pubkey_hex}: {e}")))?;
+        let connected = self.list_peers()?.iter().any(|p| p.eq_ignore_ascii_case(peer_pubkey_hex));
         if !connected {
-            return Err(LijError::Node("not connected to the provider — the channel for the pool cannot be opened".into()));
+            return Err(LijError::Node("not connected to the provider — the channel cannot be opened".into()));
         }
         let nonce = POOL_NONCE.fetch_add(1, Ordering::Relaxed);
-        let user_channel_id: u128 = crate::signer::UCID_TERMINUS_PIN_BIT | UCID_POOL_FUNDED_BIT | ((nonce as u128) << 32);
+        let user_channel_id: u128 = crate::signer::UCID_TERMINUS_PIN_BIT | UCID_POOL_FUNDED_BIT | extra_bits | ((nonce as u128) << 32);
         let mut config = UserConfig::default();
         config.channel_handshake_config.minimum_depth = 1;
         config.channel_handshake_config.commit_upfront_shutdown_pubkey = false;   // v395: as in the restore path (this is the open a pool pays for — Mix, From → Channel)
@@ -4981,6 +5047,330 @@ impl LijNode {
     /// The move's record for the page (`null` when none) — see move_target::status_json.
     pub fn move_json(&self) -> String {
         crate::move_target::status_json(crate::move_target::load(&*self.storage).as_ref(), crate::tier2_wallet::now_ms())
+    }
+
+    // ── v397: WAY 2 — the old channel's cooperative close pays the new channel's funding (crate::move_close) ───────────
+
+    /// v397: after an on-chain scan — the closed-channel records follow what the scan holds (ClosedChannelLog::follow_the_scan).
+    pub fn closed_records_follow_the_scan(&self, view: &crate::tier2_wallet::Tier2View) -> LijResult<usize> {
+        let coins: Vec<(String, u32, u32)> = view.utxos.iter().filter(|u| u.chain == crate::tier2::CHAIN_RECEIVE).map(|u| (u.txid.clone(), u.index, u.height)).collect();
+        ClosedChannelLog::new(self.storage.clone()).follow_the_scan(&coins)
+    }
+
+    /// The record for the page (`null` when none).
+    pub fn move_close_json(&self) -> String {
+        crate::move_close::status_json(crate::move_close::load(&*self.storage).as_ref(), current_time_secs())
+    }
+
+    /// BEGIN (steps 1 and 2 follow by themselves, in the tick). `new_provider` is the provider the wallet moves to —
+    /// the wallet must be connected to it; `old_channel_id_hex` the channel to move. Refused, with the reason, unless:
+    /// no other move by way 2 is going; the old channel is usable, was opened by its provider (step one of the build;
+    /// a channel the wallet opened is step two), has no payment in flight, is not closing, and its closing address was
+    /// not fixed at its opening (a channel from before engine v395 keeps that address for life). The amount is the
+    /// wallet's balance in the old channel in whole sats — reserve included: that is what its cooperative close pays.
+    pub fn move_close_begin(&self, new_provider: LspInfo, old_channel_id_hex: &str) -> LijResult<String> {
+        self.move_close_begin_inner(new_provider, old_channel_id_hex, None)
+    }
+
+    /// v399 — THE SAME FOR A CHANNEL THIS WALLET OPENED. The wallet pays that channel's closing fee, so the fee is
+    /// fixed here, in whole sats, before anything is opened or closed: the new channel's size is the balance less this
+    /// fee, to the sat, and the library signs the closing transaction at this fee and no other
+    /// (`lij_fixed_close_fee`). Between one and `CLOSE_RATE_MAX_SAT_VB` sats per virtual byte of
+    /// `move_close::OWN_CLOSE_VBYTES`.
+    pub fn move_close_begin_own(&self, new_provider: LspInfo, old_channel_id_hex: &str, closing_fee_sats: u64) -> LijResult<String> {
+        let (lo, hi) = (crate::move_close::own_close_fee_sats(1), crate::move_close::own_close_fee_sats(CLOSE_RATE_MAX_SAT_VB as u64));
+        if closing_fee_sats < lo || closing_fee_sats > hi { return Err(LijError::Node(format!("the closing fee must be between {lo} and {hi} sats"))); }
+        self.move_close_begin_inner(new_provider, old_channel_id_hex, Some(closing_fee_sats))
+    }
+
+    fn move_close_begin_inner(&self, new_provider: LspInfo, old_channel_id_hex: &str, own_fee_sats: Option<u64>) -> LijResult<String> {
+        let now = current_time_secs();
+        let cm = self.channel_manager.as_ref().ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
+        if let Some(r) = crate::move_close::load(&*self.storage) {
+            if r.state == crate::move_close::State::Released {
+                // v398 (several channels, one after the other on one instruction): the move before this one may still wait
+                // for its confirmation. It steps aside for the next only when nothing more can be asked of this wallet's
+                // signature for it: its old channel is off the list, AND that close is on record as the cooperative close
+                // that paid the new channel (`moved_into`, written when the close was seen).
+                let old_gone = parse_channel_id_hex(&r.old_channel_id).map(|id| !cm.list_channels().iter().any(|c| c.channel_id == id)).unwrap_or(false);
+                let recorded = ClosedChannelLog::new(self.storage.clone()).list().map(|l| l.iter().any(|c| c.channel_id_hex.eq_ignore_ascii_case(&r.old_channel_id) && c.moved_into.is_some())).unwrap_or(false);
+                if !(old_gone && recorded) { return Err(LijError::Node("the move before this one has not finished closing its channel yet — try again in a moment".into())); }
+                let mut past = crate::move_close::load_past(&*self.storage);
+                past.push(r.clone());
+                crate::move_close::save_past(&*self.storage, &past)?;
+                crate::move_close::clear(&*self.storage)?;   // it is in the list now, and only there
+                self.signer_provider.close_guard().clear_move();
+                if let Ok(id) = parse_channel_id_hex(&r.old_channel_id) { lightning::ln::channelmanager::lij_fixed_close_fee::remove(&id); }   // v399: that channel is closed
+                log::info!("[move-close] the move of {} waits for its confirmation in the list ({} there); the next move may begin", r.old_channel_id, past.len());
+            } else if r.is_live(now) {
+                return Err(LijError::Node("a move is already going — one channel at a time".into()));
+            }
+        }
+        let old_id = parse_channel_id_hex(old_channel_id_hex)?;
+        let c = cm.list_channels().into_iter().find(|c| c.channel_id == old_id)
+            .ok_or_else(|| LijError::Node("that channel is not open on this wallet".into()))?;
+        let old_provider = hex::encode(c.counterparty.node_id.serialize());
+        if old_provider.eq_ignore_ascii_case(&new_provider.pubkey) { return Err(LijError::Node("that channel is already with this provider".into())); }
+        if !c.is_usable { return Err(LijError::Node("the channel is not usable right now (is its provider connected?)".into())); }
+        // v399: who pays the old channel's closing fee decides which begin this is
+        match (c.is_outbound, own_fee_sats) {
+            (true, None) => return Err(LijError::Node("this wallet opened that channel itself — its closing fee must be fixed first (move_close_begin_own)".into())),
+            (false, Some(_)) => return Err(LijError::Node("the provider opened that channel and pays its closing fee — no fee is fixed for it".into())),
+            _ => {}
+        }
+        if !matches!(c.channel_shutdown_state, None | Some(lightning::ln::channel_state::ChannelShutdownState::NotShuttingDown)) { return Err(LijError::Node("the channel is already closing".into())); }
+        if c.lij_shutdown_script_set { return Err(LijError::Node("the closing address of that channel was fixed when it was opened (a channel from before engine v395) — it cannot pay a new channel".into())); }
+        if !c.pending_inbound_htlcs.is_empty() || !c.pending_outbound_htlcs.is_empty() { return Err(LijError::Node("a payment is in flight on that channel — wait for it to end".into())); }
+        let owned_sats = c.lij_value_to_self_msat / 1000;
+        if owned_sats <= own_fee_sats.unwrap_or(0) { return Err(LijError::Node(if own_fee_sats.is_some() { "the closing fee is more than this wallet has in that channel" } else { "nothing of this wallet's is in that channel" }.into())); }
+        let amount_sats = owned_sats - own_fee_sats.unwrap_or(0);   // what the closing transaction pays the wallet, to the sat
+        let nonce = self.open_outside_funded_channel(&new_provider.pubkey, amount_sats, UCID_MOVE_FUNDED_BIT)?;
+        let rec = crate::move_close::MoveClose {
+            new_provider, old_provider, old_channel_id: old_channel_id_hex.to_lowercase(), amount_sats, nonce,
+            new_channel_id: None, funding_script: None, promised_txid: None, promised_vout: None, closing_fee_sats: own_fee_sats,
+            state: crate::move_close::State::Opening, failed_why: None, began_unix: now, held_unix: None,
+        };
+        crate::move_close::save(&*self.storage, &rec)?;
+        log::info!("[move-close] begun: channel {} ({} sats{}, with {}…) into a new channel with {} ({}…), opening #{nonce}",
+            rec.old_channel_id, amount_sats, own_fee_sats.map(|f| format!(" after this wallet's closing fee of {f} sats")).unwrap_or_default(), &rec.old_provider[..16], rec.new_provider.name, &rec.new_provider.pubkey[..16]);
+        Ok(self.move_close_json())
+    }
+
+    /// From the begin of a move by way 2 to the release the wallet takes no payment: its balance in the old channel is
+    /// the new channel's size, to the sat. (After the release the old channel is closed; nothing can arrive on it.)
+    fn move_close_freezes_receiving(&self) -> bool {
+        use crate::move_close::State;
+        crate::move_close::load(&*self.storage).map(|r| r.is_live(current_time_secs()) && matches!(r.state, State::Opening | State::Named | State::Held | State::Signed | State::Saved)).unwrap_or(false)
+    }
+
+    /// STEP 6, the page's word (after the Black start kit is pushed, when that is on): the wallet may sign the closing
+    /// transaction it noted. Only from "saved".
+    pub fn move_close_release(&self) -> LijResult<String> {
+        let mut r = crate::move_close::load(&*self.storage).ok_or_else(|| LijError::Node("no move is on record".into()))?;
+        if r.state == crate::move_close::State::Released { return Ok(self.move_close_json()); }
+        if r.state != crate::move_close::State::Saved { return Err(LijError::Node(format!("the new channel is not saved yet (the move is at {:?})", r.state))); }
+        if !self.signer_provider.close_guard().release() { return Err(LijError::Node("the closing transaction was not noted on this page — reload and try again".into())); }
+        r.advance(crate::move_close::State::Released);
+        crate::move_close::save(&*self.storage, &r)?;
+        log::info!("[move-close] RELEASED: the wallet signs closing transaction {} now", r.promised_txid.as_deref().unwrap_or("?"));
+        self.move_close_unblock(&r);
+        Ok(self.move_close_json())
+    }
+
+    /// Give the move up. Before the release nothing has moved: the unfunded new channel is dropped and the rule
+    /// forgets the move — a close of the old channel that is already under way then cannot be signed for the new
+    /// channel's script, and ends by the library's own close by force after two of its timer ticks (round 5,
+    /// finding 2). After the release there is nothing to give up: the transaction may be on its way.
+    pub fn move_close_abandon(&self, why: &str) -> LijResult<String> {
+        let mut r = crate::move_close::load(&*self.storage).ok_or_else(|| LijError::Node("no move is on record".into()))?;
+        if matches!(r.state, crate::move_close::State::Released | crate::move_close::State::Done) { return Err(LijError::Node("the move is past the point where it can be given up".into())); }
+        self.move_close_end(&mut r, why);
+        Ok(self.move_close_json())
+    }
+
+    /// The orderly end before the release.
+    fn move_close_end(&self, r: &mut crate::move_close::MoveClose, why: &str) {
+        // after the release the closing transaction may exist: the new channel is its only spender for the wallet and is
+        // never dropped here (move_close_tick ends a released move only on proof that another transaction spent the
+        // old channel)
+        if matches!(r.state, crate::move_close::State::Released | crate::move_close::State::Done) { return; }
+        if !r.fail(why) { return; }
+        self.signer_provider.close_guard().clear_move();
+        if let Ok(id) = parse_channel_id_hex(&r.old_channel_id) { lightning::ln::channelmanager::lij_fixed_close_fee::remove(&id); }   // v399
+        // the new channel, never funded, is dropped: by its opening number when the move was begun on this page; else —
+        // after a reload — by its id, and only a channel that carries the move's own mark
+        let this_run = r.nonce != 0 && MOVE_NONCE_THIS_RUN.load(std::sync::atomic::Ordering::Relaxed) == r.nonce;
+        let mut dropped = if this_run { self.drop_pool_channel(r.nonce, why).unwrap_or(false) } else { false };
+        if !dropped {
+            if let (Some(id_hex), Some(cm)) = (r.new_channel_id.clone(), self.channel_manager.as_ref()) {
+                let marked = parse_channel_id_hex(&id_hex).ok().and_then(|id| cm.list_channels().into_iter().find(|c| c.channel_id == id)).map(|c| c.user_channel_id & UCID_MOVE_FUNDED_BIT != 0).unwrap_or(false);
+                if marked { dropped = self.drop_pool_channel_by_id(&id_hex, why).unwrap_or(false); }
+            }
+        }
+        log::info!("[move-close] the new channel {}", if dropped { "is dropped (it was never funded)" } else { "was not there to drop" });
+        if let Err(e) = crate::move_close::save(&*self.storage, r) { log::warn!("[move-close] the record could not be written: {e}"); }
+        log::warn!("[move-close] ENDED without the transaction — {why}. The old channel {}: {}", r.old_channel_id,
+            if r.funding_script.is_some() && r.state == crate::move_close::State::Failed { "if its close was already asked for, it is not signed for the new channel and ends by the wallet's own close by force" } else { "untouched" });
+    }
+
+    /// Tell the library the signer may be asked again for the old channel's closing signature.
+    fn move_close_unblock(&self, r: &crate::move_close::MoveClose) {
+        let Some(cm) = self.channel_manager.as_ref() else { return };
+        let (Ok(id), Ok(pk)) = (parse_channel_id_hex(&r.old_channel_id), <bitcoin::secp256k1::PublicKey as std::str::FromStr>::from_str(&r.old_provider)) else { return };
+        cm.signer_unblocked(Some((pk, id)));
+        self.manager_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// v398: the moves that wait for their confirmation (`move_close::load_past`). One leaves the list when its new
+    /// channel is open; or on proof that another transaction spent its old channel, in a block, six blocks ago — only
+    /// then can the new channel's funding never come to exist, and the new channel is dropped; or a day after its new
+    /// channel left this wallet's list some other way.
+    fn move_close_past_tick(&self) {
+        let past = crate::move_close::load_past(&*self.storage);
+        if past.is_empty() { return; }
+        let Some(cm) = self.channel_manager.as_ref() else { return };
+        let chans = cm.list_channels();
+        let closed = ClosedChannelLog::new(self.storage.clone()).list().unwrap_or_default();
+        let tip = self.ldk_best_block_height();
+        let now = current_time_secs();
+        let mut keep = Vec::new();
+        let n = past.len();
+        for r in past {
+            let new_id = r.new_channel_id.as_deref().and_then(|h| parse_channel_id_hex(h).ok());
+            let listed = new_id.and_then(|id| chans.iter().find(|c| c.channel_id == id));
+            if listed.map(|c| c.is_channel_ready).unwrap_or(false) {
+                log::info!("[move-close] DONE: the new channel {} is open (the move of {})", r.new_channel_id.as_deref().unwrap_or("?"), r.old_channel_id);
+                continue;
+            }
+            let other_spend = closed.iter().find(|c| c.channel_id_hex.eq_ignore_ascii_case(&r.old_channel_id))
+                .and_then(|c| if c.closing_confirmed && c.close_seen_height.zip(tip).map(|(h, t)| t.saturating_sub(h) >= 6).unwrap_or(false) { c.closing_txid_hex.clone() } else { None })
+                .filter(|t| r.promised_txid.as_deref().map(|p| !p.eq_ignore_ascii_case(t)).unwrap_or(false));
+            if let Some(t) = other_spend {
+                let dropped = r.new_channel_id.clone().map(|id| self.drop_pool_channel_by_id(&id, "the old channel was closed by another transaction").unwrap_or(false)).unwrap_or(false);
+                log::warn!("[move-close] ENDED after the release: transaction {t} spent the old channel {}, not the promised {}; the new channel {}", r.old_channel_id, r.promised_txid.as_deref().unwrap_or("?"), if dropped { "is dropped" } else { "was not there to drop" });
+                continue;
+            }
+            if listed.is_none() && now.saturating_sub(r.began_unix) > crate::move_close::RECORD_LIFE_SECS { continue; }
+            keep.push(r);
+        }
+        if keep.len() != n { if let Err(e) = crate::move_close::save_past(&*self.storage, &keep) { log::warn!("[move-close] the list could not be written: {e}"); } }
+    }
+
+    /// The move's record goes one step on when its condition is met. Called every tick; cheap when there is no move.
+    fn move_close_tick(&self) {
+        self.move_close_past_tick();
+        let Some(mut r) = crate::move_close::load(&*self.storage) else { return };
+        use crate::move_close::State;
+        let now = current_time_secs();
+        if matches!(r.state, State::Done | State::Failed) { return; }
+        let guard = self.signer_provider.close_guard().clone();
+        // a reload in the middle: the rule learns the move again from the record (its funding script is a foreign
+        // script to the rule until then — never signed for)
+        if guard.snapshot().is_none() {
+            if let Some(script) = r.funding_script.as_deref().and_then(|h| hex::decode(h).ok()).map(bitcoin::ScriptBuf::from_bytes) {
+                let promised = match (r.promised_txid.as_deref().and_then(|t| t.parse::<bitcoin::Txid>().ok()), r.promised_vout) { (Some(t), Some(v)) => Some((t, v)), _ => None };
+                guard.set_move(script, r.amount_sats, promised, r.state == State::Released);
+                log::info!("[move-close] the rule holds the move again after a reload (state {:?})", r.state);
+                if r.state == State::Released { self.move_close_unblock(&r); }
+            }
+        }
+        if !r.is_live(now) && r.state != State::Released { self.move_close_end(&mut r, "the move was not finished within a day"); return; }
+        let this_run = r.nonce != 0 && MOVE_NONCE_THIS_RUN.load(std::sync::atomic::Ordering::Relaxed) == r.nonce;
+        let pc = if this_run { self.pool_channels.lock().ok().and_then(|m| m.get(&r.nonce).cloned()) } else { None };
+        let mut changed = false;
+        match r.state {
+            State::Opening => {
+                match pc {
+                    // a reload before the funding script was known: the half-open channel is gone with the page
+                    None => { self.move_close_end(&mut r, "the wallet was reloaded before the new channel was named"); return; }
+                    Some(pc) if pc.closed.is_some() => { self.move_close_end(&mut r, &format!("the new provider did not take the channel ({})", pc.closed.unwrap_or_default())); return; }
+                    Some(pc) if pc.script.is_none() => {
+                        if now.saturating_sub(r.began_unix) > 60 { self.move_close_end(&mut r, "the new provider did not answer the opening of the channel within a minute — nothing was closed"); }
+                        return;
+                    }
+                    Some(pc) => if let Some(script_hex) = pc.script.clone() {
+                        // the old channel once more, as it stands now: the amount to the sat, nothing in flight. A balance that
+                        // changed since the move began ends the move here, with the old channel untouched.
+                        let still = self.channel_manager.as_ref().and_then(|cm| parse_channel_id_hex(&r.old_channel_id).ok().and_then(|id| cm.list_channels().into_iter().find(|c| c.channel_id == id)));
+                        match still {
+                            None => { self.move_close_end(&mut r, "the old channel is no longer open"); return; }
+                            Some(c) if !c.is_usable => { if now.saturating_sub(r.began_unix) > 120 { self.move_close_end(&mut r, "the old provider was not reachable for two minutes"); } return; }
+                            Some(c) if c.lij_value_to_self_msat / 1000 != r.amount_sats + r.closing_fee_sats.unwrap_or(0) || !c.pending_inbound_htlcs.is_empty() || !c.pending_outbound_htlcs.is_empty() => {
+                                self.move_close_end(&mut r, "the balance of the old channel changed before its close was asked for — nothing was closed"); return;
+                            }
+                            Some(_) => {}
+                        }
+                        // STEP 2: the close of the old channel, paying the new channel's funding script
+                        let Some(script) = hex::decode(&script_hex).ok().map(bitcoin::ScriptBuf::from_bytes) else { self.move_close_end(&mut r, "the new channel's funding script could not be read"); return; };
+                        let shutdown = match lightning::ln::script::ShutdownScript::try_from(script.clone()) { Ok(s) => s, Err(_) => { self.move_close_end(&mut r, "the new channel's funding script cannot be a closing address"); return; } };
+                        guard.set_move(script, r.amount_sats, None, false);
+                        r.funding_script = Some(script_hex);
+                        r.new_channel_id = Some(pc.channel_id.clone());
+                        r.advance(State::Named);
+                        // the record first, then the close: a reload between the two finds "named" with no close under way
+                        if let Err(e) = crate::move_close::save(&*self.storage, &r) { self.move_close_end(&mut r, &format!("the record could not be written: {e}")); return; }
+                        let asked = (|| -> LijResult<()> {
+                            let cm = self.channel_manager.as_ref().ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
+                            let id = parse_channel_id_hex(&r.old_channel_id)?;
+                            let pk = <bitcoin::secp256k1::PublicKey as std::str::FromStr>::from_str(&r.old_provider).map_err(|e| LijError::Node(format!("the old provider's key: {e}")))?;
+                            // v399: a channel this wallet opened — the library signs its close at this fee and no other
+                            if let Some(fee) = r.closing_fee_sats { lightning::ln::channelmanager::lij_fixed_close_fee::insert(&id, fee); }
+                            if let Ok(mut attempts) = self.outstanding_close_attempts.lock() {
+                                attempts.insert(id, CloseAttemptRecord { kind: CloseAttemptKind::Cooperative, started_at_unix_secs: now, counterparty_pubkey_hex: r.old_provider.clone() });
+                            }
+                            cm.close_channel_with_feerate_and_script(&id, &pk, None, Some(shutdown)).map_err(|e| LijError::Node(format!("{e:?}")))
+                        })();
+                        match asked {
+                            Ok(()) => { log::info!("[move-close] NAMED: the close of {} is asked for, paying the new channel's funding script ({} sats)", r.old_channel_id, r.amount_sats); self.manager_dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
+                            Err(e) => { self.move_close_end(&mut r, &format!("the old channel's close could not be asked for: {e}")); return; }
+                        }
+                    },
+                }
+            }
+            State::Named => {
+                // STEP 3 happened inside the signer: the transaction is noted there
+                if let Some((txid, vout)) = guard.snapshot().and_then(|m| m.promised) {
+                    r.promised_txid = Some(txid.to_string());
+                    r.promised_vout = Some(vout);
+                    r.held_unix = Some(now);
+                    r.advance(State::Held);
+                    if let Err(e) = crate::move_close::save(&*self.storage, &r) { self.move_close_end(&mut r, &format!("the record could not be written: {e}")); return; }
+                    // STEP 4: that output is the new channel's funding
+                    match self.fund_pool_channel(r.nonce, &txid.to_string(), vout) {
+                        Ok(()) => log::info!("[move-close] HELD: closing transaction {txid} noted, its output {vout} handed to the new channel as its funding; the wallet's signature waits"),
+                        Err(e) => { self.move_close_end(&mut r, &format!("the new channel did not take its funding: {e}")); return; }
+                    }
+                } else if pc.as_ref().map(|p| p.closed.is_some()).unwrap_or(true) {
+                    self.move_close_end(&mut r, "the new channel was closed before the old channel's closing transaction was seen"); return;
+                } else if now.saturating_sub(r.began_unix) > 300 {
+                    self.move_close_end(&mut r, "the old provider did not come to the closing transaction within five minutes"); return;
+                }
+            }
+            State::Held | State::Signed => {
+                match pc {
+                    None => { self.move_close_end(&mut r, "the wallet was reloaded before the new channel was saved"); return; }
+                    Some(pc) if pc.closed.is_some() => { self.move_close_end(&mut r, &format!("the new provider gave the channel up ({})", pc.closed.unwrap_or_default())); return; }
+                    Some(pc) => {
+                        if pc.signed && r.state == State::Held { changed |= r.advance(State::Signed); r.new_channel_id = Some(pc.channel_id.clone()); log::info!("[move-close] SIGNED: the new provider signed the new channel's first commitment transaction"); }
+                        if pc.saved && r.state == State::Signed { changed |= r.advance(State::Saved); log::info!("[move-close] SAVED: the channel manager is written with it — the page may release"); }
+                    }
+                }
+                if r.hold_overdue(now) { self.move_close_end(&mut r, "the new channel was not signed and saved within 30 seconds of the closing transaction"); return; }
+            }
+            // the page's word is waited for (move_close_release) — inside the same 30 seconds: the library's own patience
+            // with a withheld closing signature is two of its timer ticks, then it closes the old channel by force
+            State::Saved => { if r.hold_overdue(now) { self.move_close_end(&mut r, "the release did not come within 30 seconds of the closing transaction"); return; } }
+            State::Released => {
+                // proof that the promised transaction can never be: the old channel's funding was spent, in a block, by
+                // ANOTHER transaction (a close by force after all). Only then is a released move ended and the new
+                // channel — whose funding can no longer come to exist — dropped.
+                let other_spend = crate::closed_channel_log::ClosedChannelLog::new(self.storage.clone()).list().ok()
+                    .and_then(|l| l.into_iter().find(|c| c.channel_id_hex.eq_ignore_ascii_case(&r.old_channel_id)))
+                    // … and six blocks have passed since the close was seen: no shallow re-ordering of blocks can bring the promised transaction back
+                    .and_then(|c| if c.closing_confirmed && c.close_seen_height.zip(self.ldk_best_block_height()).map(|(h, tip)| tip.saturating_sub(h) >= 6).unwrap_or(false) { c.closing_txid_hex } else { None })
+                    .filter(|t| r.promised_txid.as_deref().map(|p| !p.eq_ignore_ascii_case(t)).unwrap_or(false));
+                if let Some(t) = other_spend {
+                    r.state = State::Failed;
+                    r.failed_why = Some(format!("after the release the old channel was closed by another transaction ({t}) — the new channel was never funded"));
+                    guard.clear_move();
+                    let dropped = r.new_channel_id.clone().map(|id| self.drop_pool_channel_by_id(&id, "the old channel was closed by another transaction").unwrap_or(false)).unwrap_or(false);
+                    if let Err(e) = crate::move_close::save(&*self.storage, &r) { log::warn!("[move-close] the record could not be written: {e}"); }
+                    log::warn!("[move-close] ENDED after the release: transaction {t} spent the old channel, not the promised {}; the new channel {}", r.promised_txid.as_deref().unwrap_or("?"), if dropped { "is dropped" } else { "was not there to drop" });
+                    return;
+                }
+                if pc.as_ref().map(|p| p.ready).unwrap_or(false) {
+                    changed |= r.advance(State::Done);
+                    guard.clear_move();
+                    log::info!("[move-close] DONE: the new channel {} is open", r.new_channel_id.as_deref().unwrap_or("?"));
+                } else if pc.is_none() {
+                    // a reload after the release: the page's own view of the opening is gone; the channel itself says
+                    let ready = r.new_channel_id.as_deref().and_then(|h| parse_channel_id_hex(h).ok()).and_then(|id| self.channel_manager.as_ref().and_then(|cm| cm.list_channels().into_iter().find(|c| c.channel_id == id))).map(|c| c.is_channel_ready).unwrap_or(false);
+                    if ready { changed |= r.advance(State::Done); guard.clear_move(); log::info!("[move-close] DONE: the new channel is open"); }
+                }
+            }
+            State::Done | State::Failed => {}
+        }
+        if changed { if let Err(e) = crate::move_close::save(&*self.storage, &r) { log::warn!("[move-close] the record could not be written: {e}"); } }
     }
 
     /// Write down what arrived on the move's hash: taken (`arrived`) or sent back as too little (`refused`).
@@ -7396,6 +7786,10 @@ impl LijNode {
             if let Ok(mut m) = self.chan_funding_heights.lock() {
                 for c in listed.iter() { if let Some(h) = c.short_channel_id.map(|s| (s >> 40) as u32).filter(|h| *h > 0) { m.insert(hex::encode(c.channel_id.0), h); } }
             }
+            // v397: and how its closing address comes to be, while no close has begun
+            if let Ok(mut m) = self.chan_close_addr_fixed.lock() {
+                for c in listed.iter() { if matches!(c.channel_shutdown_state, None | Some(lightning::ln::channel_state::ChannelShutdownState::NotShuttingDown)) { m.insert(hex::encode(c.channel_id.0), c.lij_shutdown_script_set); } }
+            }
             listed.iter().map(|c| ChannelInfo {
                 channel_id: hex::encode(c.channel_id.0),
                 counterparty_pubkey: hex::encode(c.counterparty.node_id.serialize()),
@@ -7424,6 +7818,8 @@ impl LijNode {
                 }),
                 terminus_pinned: (c.user_channel_id & crate::signer::UCID_TERMINUS_PIN_BIT) != 0,
                 pool_funded: (c.user_channel_id & UCID_POOL_FUNDED_BIT) != 0,   // Phase 1b: a Mix pool's exit funds it
+                move_funded: (c.user_channel_id & UCID_MOVE_FUNDED_BIT) != 0,   // v397: the old channel's closing transaction funds it (way 2)
+                shutdown_script_fixed: c.lij_shutdown_script_set && matches!(c.channel_shutdown_state, None | Some(lightning::ln::channel_state::ChannelShutdownState::NotShuttingDown)),   // v397: this side's closing address was fixed at the opening (a channel from before engine v395)
                 funding_height: c.short_channel_id.map(|s| (s >> 40) as u32).filter(|h| *h > 0),   // v334: the funding's block, from the scid
                 funding_txid: c.funding_txo.map(|o| o.txid.to_string()),
                 confirmations: c.confirmations,
@@ -7683,6 +8079,30 @@ impl LijNode {
             current_time_secs(), channel_id_hex
         ));
         cm.close_channel(&channel_id, &counterparty)
+            .map_err(|e| LijError::Node(format!("close_channel: LDK error {:?}", e)))?;
+        Ok(())
+    }
+
+    /// v397 (DP 2026-11-28 11:13 "Agreed, do this." — a speed choice at the close for a channel the wallet opened):
+    /// the cooperative close as `close_channel`, asking for a closing fee of at least `sat_per_vb`. The library uses
+    /// the rate only where this wallet pays the closing fee (a channel it opened): its offer is then the higher of
+    /// its own lowest rate and this one. On a channel the provider opened the provider pays and names the fee; the
+    /// rate given here changes nothing there. `sat_per_vb` 0: exactly `close_channel`.
+    pub fn close_channel_at_rate(&self, channel_id_hex: &str, sat_per_vb: u32) -> LijResult<()> {
+        if sat_per_vb == 0 { return self.close_channel(channel_id_hex); }
+        if sat_per_vb > CLOSE_RATE_MAX_SAT_VB { return Err(LijError::InvalidArgument(format!("a closing fee rate above {CLOSE_RATE_MAX_SAT_VB} sat/vB is refused"))); }
+        let channel_id = parse_channel_id_hex(channel_id_hex)?;
+        let cm = self.channel_manager.as_ref().ok_or_else(|| LijError::Node("close_channel: channel_manager not initialized".into()))?;
+        let counterparty = cm.list_channels().into_iter().find(|c| c.channel_id == channel_id).map(|c| c.counterparty.node_id)
+            .ok_or_else(|| LijError::Node(format!("close_channel: channel {channel_id_hex} not found")))?;
+        let counterparty_hex = hex::encode(counterparty.serialize());
+        {
+            let mut attempts = self.outstanding_close_attempts.lock().map_err(|e| LijError::Node(format!("Mutex poisoned: {e}")))?;
+            attempts.insert(channel_id, CloseAttemptRecord { kind: CloseAttemptKind::Cooperative, started_at_unix_secs: current_time_secs(), counterparty_pubkey_hex: counterparty_hex.clone() });
+        }
+        log::info!("Initiating cooperative close at no less than {sat_per_vb} sat/vB: channel={channel_id_hex} counterparty={counterparty_hex}");
+        close_event_record(format!("{{\"ts\":{},\"event\":\"invoke_coop_close\",\"channel\":\"{}\",\"sat_per_vb\":{}}}", current_time_secs(), channel_id_hex, sat_per_vb));
+        cm.close_channel_with_feerate_and_script(&channel_id, &counterparty, Some(sat_per_vb.saturating_mul(250)), None)
             .map_err(|e| LijError::Node(format!("close_channel: LDK error {:?}", e)))?;
         Ok(())
     }
@@ -9052,6 +9472,18 @@ pub fn parse_network(s: &str) -> LijResult<Network> {
 /// arrives as FundingTxBroadcastSafe; the pool's own sending carries the transaction (LDK never broadcasts it).
 /// Bit 127 is the Terminus pin (signer.rs); a pool channel carries both.
 pub const UCID_POOL_FUNDED_BIT: u128 = 1u128 << 126;
+/// v397 (way 2 of a change of provider, crate::move_close): the channel's funding is the closing transaction of the
+/// wallet's channel with the provider it left. Such a channel carries the pool bit too — in the library's eyes it is
+/// the same opening (no transaction of the wallet's own; the funding is handed over; the library never publishes it).
+pub const UCID_MOVE_FUNDED_BIT: u128 = 1u128 << 125;
+
+/// v397: the opening number (`pool_channels`) of the move's new channel ON THIS PAGE; 0 when the move on record was
+/// begun before a reload — the numbers start again with each page, so the record's own number then points at
+/// nothing, or at a channel of a Mix pool, and is never used to look a channel up or to drop one.
+static MOVE_NONCE_THIS_RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// v397: the highest closing fee rate `close_channel_at_rate` takes (sat/vB) — a typing slip is not paid.
+pub const CLOSE_RATE_MAX_SAT_VB: u32 = 500;
 
 /// One pool-funded channel, as the attempt sees it (`LijNode::pool_channels`).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -9482,6 +9914,23 @@ async fn check_funding_outpoints_for_spends(
             funding_txid, funding_vout, spending_txid, height
         );
 
+        // v401 (S73): in a move (LIJOX balance transfer, way 2) the old channel's closing transaction IS the new
+        // channel's funding. This walk was built for closes; a funding it must not hand to the library above the
+        // library's newest block (the coordinator's rule, and the reason in full, at
+        // `ingest_independent_confirmation`). Read here, with no wait between this line and the hand-over.
+        let library_best = cm.current_best_block().height;
+        let opens_channel = cm
+            .list_channels()
+            .iter()
+            .any(|c| c.funding_txo.map(|o| o.txid == spending_txid).unwrap_or(false));
+        if opens_channel && height > library_best {
+            log::warn!(
+                "[funding_spend_check] {}:{} spent by {} at height {} -- it funds one of this wallet's channels and the library's newest block is {}: not handed over on this lane, it waits",
+                funding_txid, funding_vout, spending_txid, height, library_best
+            );
+            complete = false; // found and not handed over -- the walk is not finished
+        }
+
         let action = {
             let mut coord = match chain_coordinator.lock() {
                 Ok(c) => c,
@@ -9504,6 +9953,8 @@ async fn check_funding_outpoints_for_spends(
                         "offline force-close: funding {}:{} spent by {}",
                         funding_txid, funding_vout, spending_txid
                     ),
+                    opens_channel,
+                    library_best: Some(library_best),
                 },
             )
         };
