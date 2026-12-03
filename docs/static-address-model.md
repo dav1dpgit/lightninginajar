@@ -69,5 +69,5 @@ at most once a minute and says so once per boot.
 ## Still open
 
 - The rotation/create screen should name the LSP it is about to register at.
-- The Umbrel's delegate-free macaroon lacks ListPayments: in-flight truth is
+- LiJ-Node-2's delegate-free macaroon lacks ListPayments: in-flight truth is
   blind there (once-a-minute re-send fallback).

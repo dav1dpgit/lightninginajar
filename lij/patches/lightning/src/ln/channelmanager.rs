@@ -8491,6 +8491,65 @@ where
 		}
 	}
 
+	/// LiJ (engine v403, S74 — DP 2026-12-02 17:08 "Do all A, B, C and D all together now … Go"; the wallet repo's
+	/// docs/design/payments-in-parts/payments-in-parts-r1.md, C): the payments this node holds as parts that do not
+	/// yet add up to the total their sender named — (payment hash, msat received so far, the total in msat, the number
+	/// of parts). The test for "incomplete" is the one `timer_tick_occurred` and `process_pending_htlc_forwards` use.
+	/// Read-only: nothing is changed, no timer is touched.
+	pub fn lij_incomplete_mpp(&self) -> Vec<(PaymentHash, u64, u64, usize)> {
+		let claimable = self.claimable_payments.lock().unwrap();
+		let mut out = Vec::new();
+		for (payment_hash, payment) in claimable.claimable_payments.iter() {
+			if payment.htlcs.is_empty() {
+				continue;
+			}
+			let got: u64 = payment.htlcs.iter().map(|h| h.sender_intended_value).sum();
+			let total = payment.htlcs[0].total_msat;
+			if total > got {
+				out.push((*payment_hash, got, total, payment.htlcs.len()));
+			}
+		}
+		out
+	}
+
+	/// LiJ (engine v403, the same round, C): return the parts of the INCOMPLETE payment `payment_hash` to their sender
+	/// now, with the reason the third timer tick gives (`MPPTimeout`) — the steps of `timer_tick_occurred` for one
+	/// payment. `timer_ticks` lives in memory only and starts at zero whenever this manager is read from storage, so a
+	/// wallet that is restarted or frozen between ticks never reaches the third; the wallet keeps the time itself and
+	/// calls this. Returns false, and does nothing, when no payment is held under the hash or when its parts add up:
+	/// a complete payment is the wallet's to claim or to fail, never timed out here.
+	pub fn lij_fail_incomplete_mpp(&self, payment_hash: &PaymentHash) -> bool {
+		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
+
+		let removed = {
+			let mut claimable = self.claimable_payments.lock().unwrap();
+			let incomplete = match claimable.claimable_payments.get(payment_hash) {
+				Some(payment) if !payment.htlcs.is_empty() => {
+					let got: u64 = payment.htlcs.iter().map(|h| h.sender_intended_value).sum();
+					payment.htlcs[0].total_msat > got
+				},
+				_ => false,
+			};
+			if incomplete {
+				claimable.claimable_payments.remove(payment_hash)
+			} else {
+				None
+			}
+		};
+		match removed {
+			Some(payment) => {
+				for htlc in payment.htlcs {
+					let source = HTLCSource::PreviousHopData(htlc.prev_hop);
+					let reason = HTLCFailReason::from_failure_code(LocalHTLCFailureReason::MPPTimeout);
+					let receiver = HTLCHandlingFailureType::Receive { payment_hash: *payment_hash };
+					self.fail_htlc_backwards_internal(&source, payment_hash, &reason, receiver, None);
+				}
+				true
+			},
+			None => false,
+		}
+	}
+
 	/// Gets error data to form an [`HTLCFailReason`] given a [`FailureCode`] and [`ClaimableHTLC`].
 	fn get_htlc_fail_reason_from_failure_code(
 		&self, failure_code: FailureCode, htlc: &ClaimableHTLC,

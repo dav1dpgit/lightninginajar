@@ -1,4 +1,4 @@
-# LDK patches — the full diff against upstream `lightning` 0.2.7 (refreshed 2026-12-01, engine v401: TESTS ONLY — four tests appended to `src/ln/lij_close_into_tests.rs` (what the wallet lists after a move is given up; the library's rule for a channel that asks 1 confirmation and is on record above the library's newest block — three tests); no line of the library is changed; see the last section below; before that, 2026-11-29, engine v399: the closing fee fixed before the close begins, `src/ln/channelmanager.rs` and `src/ln/channel.rs`, with the TEST file `src/ln/lij_fixed_close_fee_tests.rs` — see that section below; before that, 2026-11-28, engine v397: one more READ-ONLY mark on a channel as listed, `ChannelDetails::lij_shutdown_script_set` — `src/ln/channel.rs`, `src/ln/channel_state.rs`, and one line in each of the two test/bench constructors of `src/routing/router.rs` — and one new TEST file, `src/ln/lij_close_into_tests.rs`, registered in `src/ln/mod.rs`; no line that signs, sends, routes or closes is changed; see that section below; before that, 2026-11-27, engine v395: one new TEST file, `src/ln/lij_close_script_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, 2026-11-26, engine v394: one new TEST file, `src/ln/lij_move_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, the same day, engine v393: one read-only accessor, `lij_holder_csv()`, in `chain/channelmonitor.rs` — see (9) there, 8 lines; before that refreshed 2026-11-18, engine v376: the hunk LIJ PATCH v376 in `chain/channelmonitor.rs`, its test file and the one line that registers it — see `src/chain/channelmonitor.rs` (8) and `src/ln/lij_own_send_tests.rs` below; before that refreshed 2026-11-17, engine v375, the move from 0.2.6 to 0.2.7; the previous refresh 2026-10-15 at v347 lacked v360's `LijHtlcLeg` / `lij_htlc_legs` hunks — 88 lines)
+# LDK patches — the full diff against upstream `lightning` 0.2.7 (refreshed 2026-12-03, engine v403: two functions ADDED to `src/ln/channelmanager.rs` — `lij_incomplete_mpp`, which reads the payments held as parts that do not yet add up to their total, and `lij_fail_incomplete_mpp`, which returns one such payment to its sender by the steps of the library's own third-tick rule — and one new TEST file, `src/ln/lij_parts_return_tests.rs`, registered in `src/ln/mod.rs` (six tests); no existing line of the library is changed; see the last section below; before that, 2026-12-02, engine v402: TESTS ONLY — one new TEST file, `src/ln/lij_claim_same_pass_tests.rs`, and the lines that register it in `src/ln/mod.rs` (the wallet's event pass played in the order before v402 and in v402's: a payment claimed, a payment failed back, a payment over a channel just opened without confirmations — eight tests); no line of the library is changed; see that section below; before that, 2026-12-01, engine v401: TESTS ONLY — four tests appended to `src/ln/lij_close_into_tests.rs` (what the wallet lists after a move is given up; the library's rule for a channel that asks 1 confirmation and is on record above the library's newest block — three tests); no line of the library is changed; see that section below; before that, 2026-11-29, engine v399: the closing fee fixed before the close begins, `src/ln/channelmanager.rs` and `src/ln/channel.rs`, with the TEST file `src/ln/lij_fixed_close_fee_tests.rs` — see that section below; before that, 2026-11-28, engine v397: one more READ-ONLY mark on a channel as listed, `ChannelDetails::lij_shutdown_script_set` — `src/ln/channel.rs`, `src/ln/channel_state.rs`, and one line in each of the two test/bench constructors of `src/routing/router.rs` — and one new TEST file, `src/ln/lij_close_into_tests.rs`, registered in `src/ln/mod.rs`; no line that signs, sends, routes or closes is changed; see that section below; before that, 2026-11-27, engine v395: one new TEST file, `src/ln/lij_close_script_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, 2026-11-26, engine v394: one new TEST file, `src/ln/lij_move_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, the same day, engine v393: one read-only accessor, `lij_holder_csv()`, in `chain/channelmonitor.rs` — see (9) there, 8 lines; before that refreshed 2026-11-18, engine v376: the hunk LIJ PATCH v376 in `chain/channelmonitor.rs`, its test file and the one line that registers it — see `src/chain/channelmonitor.rs` (8) and `src/ln/lij_own_send_tests.rs` below; before that refreshed 2026-11-17, engine v375, the move from 0.2.6 to 0.2.7; the previous refresh 2026-10-15 at v347 lacked v360's `LijHtlcLeg` / `lij_htlc_legs` hunks — 88 lines)
 
 The engine (`lij/lij-core`, `lij/lij-wasm`) builds against `lij/patches/lightning`, a copy of the `lightning` crate at 0.2.7 with local changes (`lij/Cargo.toml`: `lightning = { path = "patches/lightning" }`). This document is the complete diff, hunk by hunk, with the purpose of each. It supersedes the 0.0.123 edition of this file (engine ≤ v240); the engine moved to 0.2.6 at v241 (2026-09-12) and to 0.2.7 at v375 (2026-11-17: the same hunks, applied to the 0.2.7 source unchanged — no hunk rejected, the sorted change lines identical), and every hunk below is the re-port of a 0.0.123 hunk except one, the re-exposed `force_close_without_broadcasting_txn` (removed upstream in 0.1). To reproduce the diff yourself:
 
@@ -18,13 +18,15 @@ diff -u  lightning-0.2.7/Cargo.toml lij/patches/lightning/Cargo.toml
 | `src/chain/channelmonitor.rs` | 232 | 0 |
 | `src/ln/channel.rs` | 44 | 4 |
 | `src/ln/channel_state.rs` | 17 | 0 |
-| `src/ln/channelmanager.rs` | 55 | 6 |
+| `src/ln/channelmanager.rs` (v403 adds two functions: 59 lines) | 114 | 6 |
+| `src/ln/lij_claim_same_pass_tests.rs` (new file, tests only — v402) | 321 | 0 |
+| `src/ln/lij_parts_return_tests.rs` (new file, tests only — v403) | 316 | 0 |
 | `src/ln/lij_close_into_tests.rs` (new file, tests only — v397; v401 appends four tests) | 465 | 0 |
 | `src/ln/lij_fixed_close_fee_tests.rs` (new file, tests only — v399) | 254 | 0 |
 | `src/ln/lij_close_script_tests.rs` (new file, tests only — v395; v397 adds the mark's check) | 189 | 0 |
 | `src/ln/lij_move_tests.rs` (new file, tests only — v394) | 227 | 0 |
 | `src/ln/lij_own_send_tests.rs` (new file, tests only — v376) | 207 | 0 |
-| `src/ln/mod.rs` (v376, v394, v395, v397 and v399: registers the five test files under `cfg(test)`) | 22 | 0 |
+| `src/ln/mod.rs` (v376, v394, v395, v397, v399, v402 and v403: registers the seven test files under `cfg(test)`) | 32 | 0 |
 | `src/ln/outbound_payment.rs` | 2 | 2 |
 | `src/ln/peer_handler.rs` | 1 | 1 |
 | `src/offers/flow.rs` | 2 | 2 |
@@ -37,9 +39,9 @@ diff -u  lightning-0.2.7/Cargo.toml lij/patches/lightning/Cargo.toml
 | `src/util/sweep.rs` | 11 | 0 |
 | `src/util/time.rs` | 50 | 1 |
 | `Cargo.toml` | 4 | 0 |
-| **total, 23 files** | **1818** | **38** |
+| **total, 25 files** | **2524** | **38** |
 
-Two kinds of change. (a) **Behavioural** — five files: `chain/chaininterface.rs`, `chain/channelmonitor.rs`, `ln/channel.rs`, `ln/channelmanager.rs`, `util/sweep.rs`; plus one **read-only field** (engine v269, 2026-09-21): `ln/channel_state.rs` adds `ChannelDetails::lij_value_to_self_msat`, LDK's own `value_to_self_msat` carried out unchanged (TLV 49, odd, default 0), and `routing/router.rs` sets it to 0 in two test/bench constructors. Each is read-only or narrows LDK's behaviour toward not broadcasting; none touches signing, key derivation, routing or gossip. One of them, since engine v376, is about HTLC handling: `chain/channelmonitor.rs` (8) changes WHEN the wallet goes on-chain over an HTLC it sent itself (3 blocks past its expiry → 4,032) — it delays a broadcast and adds none; the two v376 files under `ln/` are tests and compile into no build of the engine. (b) **Wall-clock substitutions** — `SystemTime` / `Instant` do not exist on `wasm32-unknown-unknown`, so every wall-clock call in the crate goes through `util/time.rs` (`lij_now`, `lij_since_epoch`, a browser-clock `Instant`), which reads `js_sys::Date` on wasm32 and the standard clock on every other target. Ten files carry only these substitutions; native builds are unchanged in behaviour. (The 0.0.123 edition had the same two kinds; 0.2.6 calls the clock in more places, which is why the file list grew.)
+Two kinds of change. (a) **Behavioural** — five files: `chain/chaininterface.rs`, `chain/channelmonitor.rs`, `ln/channel.rs`, `ln/channelmanager.rs`, `util/sweep.rs`; plus one **read-only field** (engine v269, 2026-09-21): `ln/channel_state.rs` adds `ChannelDetails::lij_value_to_self_msat`, LDK's own `value_to_self_msat` carried out unchanged (TLV 49, odd, default 0), and `routing/router.rs` sets it to 0 in two test/bench constructors. Each is read-only or narrows LDK's behaviour toward not broadcasting; none touches signing, key derivation, routing or gossip. One of them, since engine v376, is about HTLC handling: `chain/channelmonitor.rs` (8) changes WHEN the wallet goes on-chain over an HTLC it sent itself (3 blocks past its expiry → 4,032) — it delays a broadcast and adds none; the two v376 files under `ln/` are tests and compile into no build of the engine. Since engine v403 a second is: `ln/channelmanager.rs` gains two functions about a payment in parts of which only a part has arrived — one reads the list of them, the other returns one such payment to its sender by the steps of the library's own third-tick rule. It returns HTLCs the library would itself return at its third timer tick; it adds no way to claim or to keep anything, and the library's own rule is untouched. (b) **Wall-clock substitutions** — `SystemTime` / `Instant` do not exist on `wasm32-unknown-unknown`, so every wall-clock call in the crate goes through `util/time.rs` (`lij_now`, `lij_since_epoch`, a browser-clock `Instant`), which reads `js_sys::Date` on wasm32 and the standard clock on every other target. Ten files carry only these substitutions; native builds are unchanged in behaviour. (The 0.0.123 edition had the same two kinds; 0.2.6 calls the clock in more places, which is why the file list grew.)
 
 Files NOT touched, for the avoidance of doubt (identical to upstream byte for byte): `ln/onion_utils.rs`, `chain/chainmonitor.rs`, `chain/onchaintx.rs`, `chain/package.rs`, `sign/mod.rs`, `ln/msgs.rs`, `ln/features.rs`, and every file not listed in the table above.
 
@@ -1531,3 +1533,131 @@ No line of the library is changed. The file grows from 276 to 465 lines; it is c
 This is why the engine never hands the library a funding above the library's newest block: the provider's lane gives the block first and holds a confirmation above its tip (engine v231), and from engine v401 the independent lane does not hand over a funding above the library's newest block at all — it waits (`lij-core/src/chain_coordinator.rs`, `ingest_independent_confirmation`; the event `FundingHeldAboveBest`). The independent lane gives the library no block number.
 
 The tests are run by hand on a copy of the library outside the build (`cargo test --features unsafe_revoked_tx_signing --lib lij_`); CI does not run the library copy's tests.
+
+## `src/ln/lij_claim_same_pass_tests.rs` and `src/ln/mod.rs` (engine v402 — tests only)
+
+No line of the library is changed. A new file of 321 lines, compiled only under `cfg(test)`, and the five lines that register it in `src/ln/mod.rs`:
+
+```diff
+--- lightning-0.2.7/src/ln/mod.rs
++++ lij/patches/lightning/src/ln/mod.rs
++// LiJ (engine v402, 2026-12-02): the wallet's event pass processes the waiting HTLCs before it reads the events, so
++// an arrived payment is claimed by the same pass. Tests only; no line of the library is changed for them.
++#[cfg(test)]
++#[allow(unused_mut)]
++mod lij_claim_same_pass_tests;
+```
+
+**What the tests are for.** The library makes a received payment's `PaymentClaimable` while it processes the waiting HTLCs (`process_pending_htlc_forwards`). The wallet's event pass (`lij-core/src/node.rs`, `process_channel_events`) read the events first and processed the waiting HTLCs last, so a payment that had just arrived got its `PaymentClaimable` at the end of the pass that followed its bytes and was claimed by the next pass — in the wallet, the next inbound bytes or the 1-second tick. From engine v402 the pass also processes the waiting HTLCs before it reads the events; the call at the end stays. That is a change in `lij-core`, not in this crate. The tests play the pass on two library nodes — node 0 the provider, node 1 the wallet — call for call as the engine makes them (`event_pass` in the file), each in the order before v402 and in v402's:
+
+- `lij_claim_same_pass_before_v402_an_arrived_payment_is_claimed_one_pass_late` and `lij_claim_same_pass_an_arrived_payment_is_claimed_by_the_pass_that_follows_its_bytes` — a payment the wallet claims. Before: the pass that follows the payment's last bytes handles no event, writes nothing and has nothing for the provider; the next pass claims. With v402: the pass that follows the bytes claims, and the answer for the provider is ready when it ends;
+- `lij_claim_same_pass_before_v402_a_payment_failed_back_goes_back_one_pass_late` and `lij_claim_same_pass_a_payment_failed_back_goes_back_by_the_pass_that_follows_its_bytes` — a payment the wallet fails back (the engine does this for a payment it holds no secret for, v228): the same, one pass sooner. The fail-back is sent by the call at the end of the pass, which is why that call stays;
+- `lij_claim_same_pass_before_v402_a_payment_over_a_channel_just_opened_without_confirmations` and `lij_claim_same_pass_a_payment_over_a_channel_just_opened_without_confirmations` — the provider opens a channel to the wallet that needs no confirmation and pays over it at once (a JIT channel). The wallet accepts with the engine's own call (`accept_inbound_channel_from_trusted_peer_0conf`) and runs its pass after every message of the opening; the payment is claimed as in the first pair, and a second payment follows over the same channel;
+- `lij_claim_same_pass_before_v402_channel_ready_then_the_payment_in_two_passes` and `lij_claim_same_pass_channel_ready_is_handled_before_the_payment_that_follows_it_in_one_pass` — the same with no pass between the channel's last opening message and the payment's arrival. With v402 one pass handles `ChannelReady` and then `PaymentClaimable`, in that order: the library puts a new event behind the events already waiting, so the order in which the wallet handles events is the order it was.
+
+**Also seen in the play, and not changed by v402.** While the wallet's record of a receipt (`PaymentClaimed`) waits for a pass, the library writes nothing for the provider's next two messages (its `revoke_and_ack` and `commitment_signed`) and sends no answer to them; the pass that handles `PaymentClaimed` writes both records and the wallet's `revoke_and_ack` goes out. The tests assert this in both orders.
+
+RUN 2026-12-02 on a copy of this tree outside the repo: 30 of the wallet's own library tests pass (`--lib lij_`; 22 before). CI does not run the library copy's tests.
+
+## `src/ln/channelmanager.rs` (engine v403 — two functions added, no existing line changed) and `src/ln/lij_parts_return_tests.rs`, `src/ln/mod.rs` (tests only)
+
+**Why.** A payment in parts of which only a part reached the wallet is returned to its sender by the library at the third timer tick after the part arrived (`MPP_TIMEOUT_TICKS`, `timer_tick_occurred`). The tick count of a held part (`timer_ticks`) lives in memory only and is zero whenever the channel manager is read from storage. The engine gives the library a timer tick every 60 ticks of the page, and the page's count starts again whenever the wallet is started again. A wallet on a phone that keeps stopping it never reaches the third tick: on 2026-12-02 a part of 20,120 sats of a 120,000-sat payment stayed at the receiving wallet for 54 minutes, until the wallet was kept on the screen for over four. The wallet now keeps the time itself, by the clock and in its own storage (`lij-core/src/parts_wait.rs`), and asks the library to return one named payment.
+
+```diff
+--- lightning-0.2.7/src/ln/channelmanager.rs
++++ lij/patches/lightning/src/ln/channelmanager.rs
+@@ -8481,6 +8491,65 @@
+ 		}
+ 	}
+ 
++	/// LiJ (engine v403, S74 — DP 2026-12-02 17:08 "Do all A, B, C and D all together now … Go"; the wallet repo's
++	/// docs/design/payments-in-parts/payments-in-parts-r1.md, C): the payments this node holds as parts that do not
++	/// yet add up to the total their sender named — (payment hash, msat received so far, the total in msat, the number
++	/// of parts). The test for "incomplete" is the one `timer_tick_occurred` and `process_pending_htlc_forwards` use.
++	/// Read-only: nothing is changed, no timer is touched.
++	pub fn lij_incomplete_mpp(&self) -> Vec<(PaymentHash, u64, u64, usize)> {
++		let claimable = self.claimable_payments.lock().unwrap();
++		let mut out = Vec::new();
++		for (payment_hash, payment) in claimable.claimable_payments.iter() {
++			if payment.htlcs.is_empty() {
++				continue;
++			}
++			let got: u64 = payment.htlcs.iter().map(|h| h.sender_intended_value).sum();
++			let total = payment.htlcs[0].total_msat;
++			if total > got {
++				out.push((*payment_hash, got, total, payment.htlcs.len()));
++			}
++		}
++		out
++	}
++
++	/// LiJ (engine v403, the same round, C): return the parts of the INCOMPLETE payment `payment_hash` to their sender
++	/// now, with the reason the third timer tick gives (`MPPTimeout`) — the steps of `timer_tick_occurred` for one
++	/// payment. `timer_ticks` lives in memory only and starts at zero whenever this manager is read from storage, so a
++	/// wallet that is restarted or frozen between ticks never reaches the third; the wallet keeps the time itself and
++	/// calls this. Returns false, and does nothing, when no payment is held under the hash or when its parts add up:
++	/// a complete payment is the wallet's to claim or to fail, never timed out here.
++	pub fn lij_fail_incomplete_mpp(&self, payment_hash: &PaymentHash) -> bool {
++		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
++
++		let removed = {
++			let mut claimable = self.claimable_payments.lock().unwrap();
++			let incomplete = match claimable.claimable_payments.get(payment_hash) {
++				Some(payment) if !payment.htlcs.is_empty() => {
++					let got: u64 = payment.htlcs.iter().map(|h| h.sender_intended_value).sum();
++					payment.htlcs[0].total_msat > got
++				},
++				_ => false,
++			};
++			if incomplete {
++				claimable.claimable_payments.remove(payment_hash)
++			} else {
++				None
++			}
++		};
++		match removed {
++			Some(payment) => {
++				for htlc in payment.htlcs {
++					let source = HTLCSource::PreviousHopData(htlc.prev_hop);
++					let reason = HTLCFailReason::from_failure_code(LocalHTLCFailureReason::MPPTimeout);
++					let receiver = HTLCHandlingFailureType::Receive { payment_hash: *payment_hash };
++					self.fail_htlc_backwards_internal(&source, payment_hash, &reason, receiver, None);
++				}
++				true
++			},
++			None => false,
++		}
++	}
++
+ 	/// Gets error data to form an [`HTLCFailReason`] given a [`FailureCode`] and [`ClaimableHTLC`].
+ 	fn get_htlc_fail_reason_from_failure_code(
+ 		&self, failure_code: FailureCode, htlc: &ClaimableHTLC,
+```
+
+```diff
+--- lightning-0.2.7/src/ln/mod.rs
++++ lij/patches/lightning/src/ln/mod.rs
++// LiJ (engine v403, S74): an incomplete payment in parts — listed, and returned for one hash by the wallet's own clock
++// (`lij_incomplete_mpp`, `lij_fail_incomplete_mpp` in channelmanager.rs). The tests of those two additions.
++#[cfg(test)]
++#[allow(unused_mut)]
++mod lij_parts_return_tests;
+```
+
+The first hunk is the whole of v403's change to the library: 59 added lines, directly before `get_htlc_fail_reason_from_failure_code`. No existing line of the library is changed: `timer_tick_occurred` and its third-tick rule are as they were.
+
+- `lij_incomplete_mpp` only reads: for each held payment whose parts add up to less than the total its sender named, the payment hash, the msat received, the total and the number of parts. The test for "incomplete" is the one `timer_tick_occurred` and `process_pending_htlc_forwards` use (`total_msat` against the sum of `sender_intended_value`).
+- `lij_fail_incomplete_mpp` does, for one payment hash, what `timer_tick_occurred` does for a payment whose third tick has come: takes it out of the held payments and returns every part with the reason `MPPTimeout` through `fail_htlc_backwards_internal`. It does nothing, and answers false, when nothing is held under the hash or when the parts add up — a complete payment is the wallet's to claim or to fail and is never timed out by this call.
+
+**When the engine calls it** (`lij-core/src/node.rs`, `parts_look`, every 5 ticks; the rule in `lij-core/src/parts_wait.rs`): the payment was first seen at least 180 seconds ago by the clock, and the wallet has had a usable channel for 15 seconds without a break with no further part of that payment arriving. In a wallet that runs without a break the library's own rule returns the part between 120 and 180 seconds after it arrived, so the engine's call is never the earlier of the two there.
+
+The tests (`src/ln/lij_parts_return_tests.rs`, 316 lines, compiled only under `cfg(test)`, registered by five lines in `src/ln/mod.rs`):
+
+- `lij_parts_return_1_one_part_of_two_is_listed_and_returned_as_the_third_tick_returns_it` — one part of two reaches the wallet: it is listed with its figures; the call returns it and the sender's side sees the failure the third tick gives.
+- `lij_parts_return_2_a_complete_payment_is_not_listed_and_not_returned_and_is_claimed` — both parts arrived: not listed, the call answers false, the payment is claimed as usual.
+- `lij_parts_return_3_the_second_part_arrives_after_the_first_was_listed_and_the_payment_is_claimed` — listed while one part is there; the second arrives; no longer listed; claimed.
+- `lij_parts_return_4_nothing_held_under_a_hash_is_not_listed_and_not_returned`.
+- `lij_parts_return_5_after_a_restart_the_part_is_still_listed_the_ticks_start_again_and_it_can_be_returned` — the field case: the manager is read from storage with the part held; four ticks in all do not return it (the count started again); the call does.
+- `lij_parts_return_6_the_ticks_own_rule_is_untouched` — without the call, the third tick returns the part as before.
+
+RUN 2026-12-02 on a copy of this tree outside the repo: 36 of the wallet's own library tests pass (`--lib lij_`; 30 before) and the library's own 31 tests of payments in parts pass (`--lib mpp`). CI does not run the library copy's tests.

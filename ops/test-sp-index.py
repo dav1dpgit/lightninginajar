@@ -137,7 +137,7 @@ try:
     st, j, _ = get("/sp/info"); check(st == 404 and "no silent-payment index" in j["error"], "no SP_DB → 404 'no silent-payment index on this box'")
 finally:
     t2.terminate()
-# S50 (DP: backfill the UM890 to 840,000): a lowered start fills the gap below and re-links the chain heads at the seam
+# S50 (DP: backfill LiJ-Node to 840,000): a lowered start fills the gap below and re-links the chain heads at the seam
 for b in (3, 2, 1):
     txs = [{"txid": "cb9%d" % b + "0" * 60, "vin": [{"coinbase": "00"}], "vout": []}, mk_tx(V[10 + b], True)]
     CHAIN.insert(0, {"hash": hashlib.sha256(("below%d" % b).encode()).hexdigest(), "tx": txs})

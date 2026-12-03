@@ -38,7 +38,7 @@ so a policy change cannot be internal-only.
   (circuit.go IncomingAmount ← pkt.incomingAmount): `fwdinghistory` will show
   the policy fee earned, not the capped one. The adapter must keep its own
   internal-forward log for the LSP monitor (#10).
-- Requires LND ≥ 0.18 on the LSP (UM890 0.20.1 ✓; Umbrel version to check).
+- Requires LND ≥ 0.18 on the LSP (LiJ-Node 0.20.1 ✓; LiJ-Node-2's version to check).
   The adapter advertises the cap only when its node supports it — an
   OPTIONAL LIJOX manifest field (e.g. internal_fee_cap_msat).
 - Revenue: at 0.1 % the cap bites above 9,000 sats (500k internal send:

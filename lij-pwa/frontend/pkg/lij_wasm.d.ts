@@ -960,6 +960,13 @@ export class LijWalletHandle {
      */
     open_lsp_channel_with(req: string): Promise<any>;
     outstanding_close_attempts(): string;
+    /**
+     * v403 (C, D): the incoming payments in parts of which a part has arrived and the rest has not, as the engine
+     * has them written down — `[{"hash","got_msat","total_msat","parts","first_seen"}]`, the oldest first. The
+     * engine sends such a payment back to its sender once it has waited 180 seconds by the clock and the wallet
+     * has been connected for 15 seconds with no further part (lij-core parts_wait.rs). "" while the wallet is busy.
+     */
+    parts_waiting_json(): string;
     peek_channel_index(): number;
     /**
      * Build #4 confirmation instrument: pending-record audit vs the
@@ -2010,6 +2017,7 @@ export interface InitOutput {
     readonly lijwallethandle_open_lsp_channel: (a: number, b: bigint, c: number) => any;
     readonly lijwallethandle_open_lsp_channel_with: (a: number, b: number, c: number) => any;
     readonly lijwallethandle_outstanding_close_attempts: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_parts_waiting_json: (a: number) => [number, number];
     readonly lijwallethandle_peek_channel_index: (a: number) => [number, number, number];
     readonly lijwallethandle_pending_onchain_audit_json: (a: number) => any;
     readonly lijwallethandle_perf_clear: (a: number) => void;
@@ -2147,8 +2155,8 @@ export interface InitOutput {
     readonly wasm_bindgen__convert__closures_____invoke__h4e6bce1ec0492195: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_305: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_307: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

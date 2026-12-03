@@ -549,7 +549,7 @@ mod tests {
 
     #[test]
     fn v349_the_preference_orders_the_doors() {
-        // the UM890's intended record: the tunnel first (what old wallets read), the direct door second
+        // LiJ-Node's intended record: the tunnel first (what old wallets read), the direct door second
         let info = rec(vec![r("cloudflare", "lijox"), r("direct", "direct")]);
         let d = allowed_routes(&info, "direct-first");
         assert_eq!(d.iter().map(|x| x.reach.as_str()).collect::<Vec<_>>(), vec!["direct", "cloudflare"], "directly when possible: the direct door first, whatever the operator's order");

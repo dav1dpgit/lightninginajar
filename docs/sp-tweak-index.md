@@ -1,7 +1,7 @@
 # The silent-payment tweak index — what a LIJOX box serves, and why (S50, 2026-09-28)
 
-Status: LIVE on the UM890 since 2026-09-28 17:48 PDT (start height 969,075 = that moment's tip; coincurve 21.0.0;
-`/sp/info` through the tunnel); the Umbrel stays without it (DP). The wallet side (SP receive)
+Status: LIVE on LiJ-Node since 2026-09-28 (start height 969,075 = that moment's tip; coincurve 21.0.0;
+`/sp/info` through the tunnel); LiJ-Node-2 stays without it (DP). The wallet side (SP receive)
 is not built yet — this document is the box half of the LIJOX standard for silent payments.
 
 ## 1. The problem in plain words
@@ -61,8 +61,8 @@ checked byte-for-byte (`spcommit-test-vectors.json`); the per-block commitment d
 Without `SP_DB` the routes answer 404 `no silent-payment index on this box` — the wallet reads that as "this
 provider does not serve silent payments" (an LSP-card item, like the kit holder and the Push Key).
 
-**The index is optional per LSP** (DP, 2026-09-28: "SP is an option for LSPs, not just for wallets"): the UM890
-serves it; the Umbrel (LSP-2) does not and is not expected to. A wallet on a provider without it can still send to
+**The index is optional per LSP** (DP, 2026-09-28: "SP is an option for LSPs, not just for wallets"): LiJ-Node
+serves it; LiJ-Node-2 does not and is not expected to. A wallet on a provider without it can still send to
 sp1 addresses (the sender needs no index) but cannot receive on its own sp1 address there; the LSP card says so.
 
 Sizes: ~33 bytes per eligible transaction; at recent volumes ~9 KB per block, ~25 MB per week of index; a
@@ -78,7 +78,7 @@ Sizes: ~33 bytes per eligible transaction; at recent volumes ~9 KB per block, ~2
    index downward — the backfill runs first), `SP_MEMPOOL=1`.
 3. `SP_DB` added to `lij-tier2`'s environment; restart. `curl /sp/info` is the receipt.
 
-A lowered `SP_START_HEIGHT` (a backfill — DP, 2026-09-28 19:05: the UM890 to **840,000**, the block band in which the
+A lowered `SP_START_HEIGHT` (a backfill — DP, 2026-09-28 19:05: LiJ-Node to **840,000**, the block band in which the
 first wallets that could receive a silent payment shipped; nothing older can exist) fills the gap a slice at a time
 BEHIND the live head — new tip blocks and the mempool keep being served — and re-links the chain heads above the old
 start once the gap closes (they were chained from the genesis value while the block below them was missing). The
@@ -99,7 +99,7 @@ per-case tweak, not against itself.
 Start height (position put to DP): the tip on the day the index starts — no LiJ wallet can hold a silent
 payment before LiJ ships receive; a seed that received silent payments in another wallet earlier is a
 backfill decision, not a default. Indexing from taproot activation (block 709,632) is days of work on an RPi4
-and hours on the UM890; from a recent height it is minutes.
+and hours on LiJ-Node; from a recent height it is minutes.
 
 ## 6. What the wallet does with it (engine v287–v290, 2026-09-28 — `lij-core/src/sp_scan.rs`)
 

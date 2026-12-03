@@ -101,7 +101,7 @@ fn main() {
     match counterparty {
         Some(pk) => {
             println!("Counterparty node_id: {}", hex::encode(pk.serialize()));
-            println!("  (expected UM890:    03201938e37213f38e308c45ec7f3a32b9d45d33203bb850c9a41782389d086b0c)");
+            println!("  (expected LiJ-Node: 03201938e37213f38e308c45ec7f3a32b9d45d33203bb850c9a41782389d086b0c)");
         }
         None => println!("Counterparty node_id: NOT FOUND"),
     }
@@ -216,9 +216,9 @@ fn main() {
     // ── Channel value, hardcoded reference (LDK doesn't expose directly) ──
     const CHANNEL_VALUE_SATS: u64 = 101_000;
     println!("\n── Reference ──");
-    println!("Channel capacity (per UM890 lncli): {} sats", CHANNEL_VALUE_SATS);
+    println!("Channel capacity (per LiJ-Node's lncli): {} sats", CHANNEL_VALUE_SATS);
     println!("Our to_remote claim (from monitor):  50,500 sats");
-    println!("UM890 to_local (after 144-block CSV): 49,900 sats");
-    println!("Commit fee (paid by UM890 as initiator):  600 sats");
+    println!("LiJ-Node to_local (after 144-block CSV): 49,900 sats");
+    println!("Commit fee (paid by LiJ-Node as initiator):  600 sats");
 }
 

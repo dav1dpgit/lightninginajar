@@ -56,6 +56,8 @@ const KEY_LNURLP_NEXT_INDEX: &str = "lij_lnurlp_next_index";
 /// derivation index, and the pushes this wallet accepted from a link (hash → PushIn). All three
 /// ride in the state blob; an accepted push's KEY lives in the LNURLp pool (hash → preimage) so
 /// the one claim path finds it when the provider's delivery lands.
+/// v403: the look at the waiting parts runs once in this many of the page's one-second ticks.
+pub const PARTS_LOOK_EVERY_TICKS: u64 = 5;
 const KEY_SENT_LOG: &str = "lij_sent_log";                    // v386: the end of each sent payment (sent_log.rs), keyed by payment hash
 const KEY_PUSH_OUT: &str = "lij_push_out";
 const KEY_PUSH_NEXT_INDEX: &str = "lij_push_next_index";
@@ -605,6 +607,11 @@ pub struct LijNode {
     /// ChannelClosed handler files no close for them, every monitor reader skips them, and `restore` archives their
     /// monitor keys before loading.
     never_funded: Arc<Mutex<std::collections::HashMap<String, crate::jit_funding::NeverFunded>>>,
+    /// v403 (crate::parts_wait): the incomplete payments in parts this wallet holds, with the time each was first seen.
+    /// Read from storage at the start (the time must outlive a restart), written on every change.
+    parts_wait: Arc<Mutex<crate::parts_wait::Book>>,
+    /// v403: the unix second since which a channel has been usable without a break in this run; None while none is.
+    parts_linked_since: Arc<Mutex<Option<u64>>>,
     /// v364: the audit's drop decisions (channel id, counterparty, outpoint key), made in the async block on the
     /// provider's answer and CARRIED OUT by the next synchronous tick on a FRESH view — never on the view taken before
     /// the HTTP round trip (the review, finding 6).
@@ -794,7 +801,7 @@ pub struct LspRoutePreparation {
 
 /// MPP (v158): one shard of a multipath payment — which wallet→LSP channel
 /// carries it (`scid`) and how many msat it delivers toward the destination.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MppPart {
     pub scid: u64,
     pub part_msat: u64,
@@ -897,6 +904,28 @@ pub(crate) fn route_apply_exact_msat(fees: &mut [u64], exact_msat: u64) -> bool 
 }
 
 #[cfg(test)]
+mod v402_event_pass_order_tests {
+    /// v402: in the event pass the waiting HTLCs are processed BEFORE the events are read, and again at the end,
+    /// after the claims and the fail-backs. This test reads the source: it keeps the two calls where they are. What
+    /// the order DOES is played with the library's own test tools (patches/lightning/src/ln/lij_claim_same_pass_tests.rs).
+    #[test]
+    fn v402_the_waiting_htlcs_are_processed_before_the_events_are_read_and_again_at_the_end() {
+        let src = include_str!("node.rs");
+        // (the needle is in two pieces so that this test's own text is not what is found)
+        let start = src.find(concat!("pub fn process_channel_", "events(&self) -> LijResult<bool> {")).expect("the event pass");
+        let rest = &src[start..];
+        let body = &rest[..rest.find("\n    }\n").expect("the end of the event pass")];
+        let forwards: Vec<usize> = body.match_indices(concat!("cm.process_pending_htlc_", "forwards();")).map(|(i, _)| i).collect();
+        assert_eq!(forwards.len(), 2, "two calls: one before the events are read, one at the end");
+        let events = body.find("cm.process_pending_events(").expect("the events are read");
+        let claim = body.find("cm.claim_funds(").expect("the claims");
+        let fail = body.find("cm.fail_htlc_backwards(").expect("the fail-backs");
+        assert!(forwards[0] < events, "the first call comes before the events are read");
+        assert!(events < claim && claim < fail && fail < forwards[1], "the last call comes after the claims and the fail-backs");
+    }
+}
+
+#[cfg(test)]
 mod v371_exact_msat_tests {
     use super::route_apply_exact_msat as f;
     #[test]
@@ -921,6 +950,474 @@ mod v371_exact_msat_tests {
         assert!(!f(&mut gap, 5_001_000), "a gap of a whole sat is not this rounding");
         assert_eq!(gap, vec![5_000_000]);
         assert!(!f(&mut [], 1));
+    }
+}
+
+/// v403 (S74, DP 2026-12-02 17:08 "Do all A, B, C and D all together now … Go"; the wallet repo's
+/// docs/design/payments-in-parts/, A and B): A CHANNEL OF THE WALLET'S TO ITS PROVIDER, AS A PART OF A PAYMENT MEETS IT.
+/// `room_msat`: the most its next HTLC may carry — LDK's own next_outbound_htlc_limit_msat (never above
+/// outbound_capacity_msat; the split's plan reads the smaller of the two, which is this figure). `min_msat`: the least
+/// — next_outbound_htlc_minimum_msat. These are the two figures LDK's send_htlc itself refuses an HTLC by
+/// ("Cannot send more than our next-HTLC maximum", "Cannot send less than our next-HTLC minimum").
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChanRoom {
+    /// The id the split's plan uses for it: the channel's own id, or its alias while it has none.
+    pub scid: u64,
+    pub alias: Option<u64>,
+    pub room_msat: u64,
+    pub min_msat: u64,
+}
+impl ChanRoom {
+    pub fn is(&self, scid: u64) -> bool { self.scid == scid || self.alias == Some(scid) }
+}
+
+/// v403: ONE PART WITH ITS ROUTE KNOWN. `part_msat`: what it delivers. `need_msat`: what the wallet's own HTLC of it
+/// carries on the channel `scid` — the part and every fee of its route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartNeed {
+    pub scid: u64,
+    pub part_msat: u64,
+    pub need_msat: u64,
+}
+
+/// v403 (A): why a part cannot leave the wallet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartStop {
+    /// The parts on this channel need more than its next HTLC may carry (`need_msat`: all of them together).
+    Over { scid: u64, need_msat: u64, room_msat: u64 },
+    /// A part on this channel is below the least the channel sends right now.
+    Under { scid: u64, need_msat: u64, min_msat: u64 },
+    /// No usable channel of the wallet's has this id.
+    NoChannel { scid: u64 },
+}
+
+/// v403 (A): THE PARTS THAT CANNOT LEAVE THE WALLET. Empty: every part can.
+/// THE FIELD CASE (2026-12-02): 120,000 sats from a wallet on one provider to a wallet on another, split 99,880 +
+/// 20,120. The plan sizes a part with room for ONE forwarding fee (fee_adjusted_deliverable_msat: the wallet's own
+/// provider's); the route crossed a second provider with a fee of its own, so the first part's HTLC had to carry
+/// 100,079,859 msat on a channel whose next HTLC could carry about 99,980,000. LDK refused that one HTLC and sent the
+/// other; the second part waited at the receiving wallet for a rest that never came. A payment in parts of which one
+/// part cannot leave is not sent at all.
+pub fn mpp_parts_that_cannot_leave(needs: &[PartNeed], rooms: &[ChanRoom]) -> Vec<PartStop> {
+    let mut out: Vec<PartStop> = Vec::new();
+    let mut seen: Vec<u64> = Vec::new();
+    for n in needs {
+        let room = match rooms.iter().find(|r| r.is(n.scid)) {
+            Some(r) => r,
+            None => { out.push(PartStop::NoChannel { scid: n.scid }); continue; }
+        };
+        if n.need_msat < room.min_msat {
+            out.push(PartStop::Under { scid: room.scid, need_msat: n.need_msat, min_msat: room.min_msat });
+        }
+        if seen.contains(&room.scid) { continue; }
+        seen.push(room.scid);
+        // several parts on one channel (the receiver's sizes, v368): each is an HTLC of its own on it, and what
+        // they carry together cannot be more than the next one alone may
+        let all: u64 = needs.iter().filter(|m| room.is(m.scid)).map(|m| m.need_msat).fold(0u64, |a, b| a.saturating_add(b));
+        if all > room.room_msat {
+            out.push(PartStop::Over { scid: room.scid, need_msat: all, room_msat: room.room_msat });
+        }
+    }
+    out
+}
+
+/// v403 (B): the check of a set of parts once their routes' fees are known.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MppFeeFit {
+    /// Every part can leave: send the parts as they are.
+    Fits,
+    /// Re-sized parts — the same total, to the sat. Their routes are asked again and the check is made again.
+    /// `most_msat`: the most that fits for this payee by the same reckoning (the wallet user's fee margin taken off).
+    Refit { parts: Vec<MppPart>, most_msat: u64 },
+    /// It cannot be made to fit. `sendable_msat`: the most that does, for this payee, with these fees — 0 where
+    /// this rule cannot say (several parts on one channel: sizes the receiving wallet's provider gave).
+    Exceeds { sendable_msat: u64 },
+}
+
+/// v403 (B): kept free on each channel when a part is re-sized — two sats, against the rounding of fees hop by hop.
+pub const MPP_FEE_MARGIN_MSAT: u64 = 2_000;
+/// v403 (B): re-sizing rounds at most; a payment that still does not fit after them is refused whole.
+pub const MPP_FEE_REFITS_MAX: u32 = 2;
+/// LDK's ceiling for the parts of one payment (as mpp_refit_parts).
+const MPP_PARTS_MAX: usize = 10;
+
+/// v403 (B): THE PARTS RE-SIZED WITH ALL THE FEES OF THEIR ROUTE.
+/// Nothing is changed when every part can leave (mpp_parts_that_cannot_leave). Otherwise, with one part per channel
+/// (the plan's own shape):
+/// THE FEES. What a route costs is read from the routes just answered: the RATE from the largest part (its fee ÷
+/// its amount — a base fee weighs least on the largest), and for each part its BASE, what its fee is above that
+/// rate. A channel with a part delivers at most (room − margin − its part's base) ÷ (1 + rate); a channel without
+/// one, the same with the largest base seen. Whole sats.
+/// THE LAYING. A part over its channel's most is cut to it; a part under its channel's least is taken off. What
+/// was taken off goes first to the channels that still carry a part, the one with the most room left first, then to
+/// channels without a part, the roomiest first; a channel whose least is more than what is left to lay gets its
+/// least, the difference taken from the largest part that can spare it. A part that could leave as it was is never
+/// made smaller except for that. If it cannot all be laid, the payment does not fit, and the most that does is
+/// named (the wallet user's own fee margin taken off, as the "can send" figure).
+/// The total of the parts is unchanged, to the sat (v161). The routes are asked again for the new sizes and this
+/// check is made again by the caller; mpp_parts_that_cannot_leave stands before the send whatever this estimated.
+pub fn mpp_refit_for_fees(needs: &[PartNeed], rooms: &[ChanRoom], user_margin_sats: u64) -> MppFeeFit {
+    if mpp_parts_that_cannot_leave(needs, rooms).is_empty() { return MppFeeFit::Fits; }
+    // several parts on one channel: sizes the receiving wallet's provider gave (v368) — not re-sized here
+    for (i, n) in needs.iter().enumerate() {
+        if needs.iter().skip(i + 1).any(|m| m.scid == n.scid || rooms.iter().any(|r| r.is(n.scid) && r.is(m.scid))) {
+            return MppFeeFit::Exceeds { sendable_msat: 0 };
+        }
+    }
+    let big = match needs.iter().max_by(|a, b| a.part_msat.cmp(&b.part_msat).then(b.scid.cmp(&a.scid))) {
+        Some(b) if b.part_msat > 0 => b,
+        _ => return MppFeeFit::Exceeds { sendable_msat: 0 },
+    };
+    let fee_of = |n: &PartNeed| -> u128 { n.need_msat.saturating_sub(n.part_msat) as u128 };
+    // the rate, as two whole numbers: rate_fee ÷ rate_part
+    let (rate_part, rate_fee) = (big.part_msat as u128, fee_of(big));
+    let base_of = |n: &PartNeed| -> u128 { fee_of(n).saturating_sub(n.part_msat as u128 * rate_fee / rate_part) };
+    let base_most: u128 = needs.iter().map(|n| base_of(n)).max().unwrap_or(0);
+    let most_sats = |room_msat: u64, base: u128| -> u64 {
+        let off = MPP_FEE_MARGIN_MSAT as u128 + base;
+        if (room_msat as u128) <= off { return 0; }
+        ((room_msat as u128 - off) * rate_part / (rate_part + rate_fee) / 1000) as u64
+    };
+    let least_sats = |min_msat: u64| -> u64 { ((min_msat + 999) / 1000).max(1) };
+
+    struct Lay { scid: u64, lo: u64, hi: u64, sats: u64, had_part: bool }
+    let mut lays: Vec<Lay> = Vec::new();
+    let total_sats: u64 = needs.iter().map(|n| n.part_msat / 1000).sum();
+    for n in needs {
+        let have = n.part_msat / 1000;
+        let (lo, mut hi, leaves) = match rooms.iter().find(|r| r.is(n.scid)) {
+            Some(r) => (least_sats(r.min_msat), most_sats(r.room_msat, base_of(n)), n.need_msat >= r.min_msat && n.need_msat <= r.room_msat),
+            None => (1, 0, false),
+        };
+        if leaves { hi = hi.max(have); }
+        if hi < lo { hi = 0; }
+        let sats = if leaves { have } else if have > hi { hi } else if have < lo { 0 } else { have };
+        lays.push(Lay { scid: n.scid, lo, hi, sats, had_part: true });
+    }
+    let mut empty: Vec<Lay> = rooms.iter()
+        .filter(|r| !needs.iter().any(|n| r.is(n.scid)))
+        .map(|r| { let (lo, hi) = (least_sats(r.min_msat), most_sats(r.room_msat, base_most)); Lay { scid: r.scid, lo, hi: if hi < lo { 0 } else { hi }, sats: 0, had_part: false } })
+        .collect();
+    empty.sort_by(|a, b| b.hi.cmp(&a.hi).then(a.scid.cmp(&b.scid)));
+    lays.extend(empty);
+
+    let most_all: u64 = lays.iter().map(|l| l.hi).sum();
+    let most_msat = most_all.saturating_sub(user_margin_sats).saturating_mul(1000);
+    let mut spill: u64 = total_sats - lays.iter().map(|l| l.sats).sum::<u64>();
+
+    // first the channels that still carry a part — the one with the most room left first
+    let mut order: Vec<usize> = (0..lays.len()).filter(|&i| lays[i].sats > 0).collect();
+    order.sort_by(|&i, &j| (lays[j].hi - lays[j].sats).cmp(&(lays[i].hi - lays[i].sats)).then(lays[i].scid.cmp(&lays[j].scid)));
+    for i in order {
+        if spill == 0 { break; }
+        let take = spill.min(lays[i].hi - lays[i].sats);
+        lays[i].sats += take; spill -= take;
+    }
+    // then the channels without one (a part taken off its channel among them), in their order
+    for i in 0..lays.len() {
+        if spill == 0 { break; }
+        if lays[i].sats > 0 || lays[i].hi == 0 { continue; }
+        let mut take = spill.min(lays[i].hi);
+        if take < lays[i].lo {
+            // its least is more than what is left to lay: the difference comes from the largest part that can spare it
+            let short = lays[i].lo - take;
+            let giver = (0..lays.len())
+                .filter(|&j| j != i && lays[j].sats >= lays[j].lo.saturating_add(short))
+                .max_by(|&a, &b| lays[a].sats.cmp(&lays[b].sats).then(lays[b].scid.cmp(&lays[a].scid)));
+            match giver {
+                Some(j) => { lays[j].sats -= short; spill += short; take = lays[i].lo; }
+                None => continue,
+            }
+        }
+        lays[i].sats = take; spill -= take;
+    }
+    if spill > 0 { return MppFeeFit::Exceeds { sendable_msat: most_msat }; }
+    let parts: Vec<MppPart> = lays.iter().filter(|l| l.sats > 0).map(|l| MppPart { scid: l.scid, part_msat: l.sats * 1000 }).collect();
+    if parts.is_empty() || parts.len() > MPP_PARTS_MAX { return MppFeeFit::Exceeds { sendable_msat: most_msat }; }
+    debug_assert_eq!(parts.iter().map(|p| p.part_msat / 1000).sum::<u64>(), total_sats);
+    debug_assert!(lays.iter().all(|l| l.had_part || l.sats == 0 || l.sats >= l.lo));
+    MppFeeFit::Refit { parts, most_msat }
+}
+
+/// v403 (A, D): the words when a payment in parts does not fit — nothing was sent.
+pub const MPP_DOES_NOT_FIT: &str = "this payment does not fit your channels once every fee on the way is counted \u{2014} nothing was sent";
+/// v403 (A, D): … when a part of it is below the least one of the wallet's channels sends right now.
+pub const MPP_PART_TOO_SMALL: &str = "one part of this payment is smaller than your channel sends right now \u{2014} nothing was sent";
+/// v403 (A, D): … when a channel a part was planned on is not usable at the moment of sending.
+pub const MPP_CHANNEL_NOT_READY: &str = "one of your channels was not ready for its part of this payment \u{2014} nothing was sent";
+
+/// v403 (A, D): the words for the parts that cannot leave (mpp_parts_that_cannot_leave) — the first that applies.
+pub fn mpp_stop_words(stops: &[PartStop]) -> &'static str {
+    if stops.iter().any(|s| matches!(s, PartStop::Over { .. })) { MPP_DOES_NOT_FIT }
+    else if stops.iter().any(|s| matches!(s, PartStop::Under { .. })) { MPP_PART_TOO_SMALL }
+    else { MPP_CHANNEL_NOT_READY }
+}
+
+/// v403: what a built path of a payment in parts needs of the wallet's channel — read from the very path that is
+/// sent. The first hop is the wallet's own channel; LDK's HTLC on it carries the path's fees and its final value.
+pub fn mpp_need_of_path(path: &Path) -> PartNeed {
+    PartNeed {
+        scid: path.hops.first().map(|h| h.short_channel_id).unwrap_or(0),
+        part_msat: path.final_value_msat(),
+        need_msat: path.fee_msat().saturating_add(path.final_value_msat()),
+    }
+}
+
+/// v403 (B): what the split send did with the parts and their routes.
+pub enum MppSend {
+    /// Handed to LDK as one payment (`success`), or refused whole before anything left (`success` false, `error`).
+    Sent(PaymentResult, lightning::ln::channelmanager::PaymentId),
+    /// Nothing sent: the parts re-sized for the fees of their routes. Ask the routes again with these.
+    Refit(Vec<MppPart>),
+    /// Nothing sent: it does not fit the wallet's channels with every fee counted. 0: no figure to name.
+    DoesNotFit { sendable_msat: u64 },
+}
+
+#[cfg(test)]
+mod v403_parts_fit_tests {
+    use super::*;
+
+    /// What a part needs on the wallet's channel: the fees of the forwarding nodes after the provider, last first
+    /// (each on the amount it forwards), then the provider's own fee on the sum — as build_mpp_path adds them.
+    fn need(part_msat: u64, after_provider: &[(u64, u64)], provider: (u64, u64)) -> u64 {
+        let mut amt = part_msat;
+        for (base, ppm) in after_provider { amt += base + amt * ppm / 1_000_000; }
+        amt + provider.0 + amt * provider.1 / 1_000_000
+    }
+    fn needs_of(parts: &[MppPart], after: &[(u64, u64)], prov: (u64, u64)) -> Vec<PartNeed> {
+        parts.iter().map(|p| PartNeed { scid: p.scid, part_msat: p.part_msat, need_msat: need(p.part_msat, after, prov) }).collect()
+    }
+    fn room(scid: u64, room_msat: u64) -> ChanRoom { ChanRoom { scid, alias: None, room_msat, min_msat: 1_000 } }
+    fn part(scid: u64, sats: u64) -> MppPart { MppPart { scid, part_msat: sats * 1000 } }
+    fn total(parts: &[MppPart]) -> u64 { parts.iter().map(|p| p.part_msat).sum() }
+    /// The engine's loop: check, re-size, ask the routes again — MPP_FEE_REFITS_MAX rounds at most.
+    fn settle(mut parts: Vec<MppPart>, rooms: &[ChanRoom], after: &[(u64, u64)], prov: (u64, u64)) -> Result<(Vec<MppPart>, u32), MppFeeFit> {
+        let mut rounds = 0;
+        loop {
+            match mpp_refit_for_fees(&needs_of(&parts, after, prov), rooms, 0) {
+                MppFeeFit::Fits => return Ok((parts, rounds)),
+                MppFeeFit::Refit { parts: p, most_msat } => {
+                    if rounds >= MPP_FEE_REFITS_MAX { return Err(MppFeeFit::Refit { parts: p, most_msat }); }
+                    rounds += 1; parts = p;
+                }
+                e => return Err(e),
+            }
+        }
+    }
+    fn all_leave(parts: &[MppPart], rooms: &[ChanRoom], after: &[(u64, u64)], prov: (u64, u64)) {
+        let stops = mpp_parts_that_cannot_leave(&needs_of(parts, after, prov), rooms);
+        assert!(stops.is_empty(), "{:?} of {:?}", stops, parts);
+    }
+    /// The plan as mpp_plan lays it: largest channel first, each to its one-fee size (the provider's own fee).
+    fn plan(total_sats: u64, rooms: &[ChanRoom], own: (u64, u64)) -> Option<Vec<MppPart>> {
+        let fill = |r: u64| (r.saturating_sub(own.0) as u128 * 1_000_000 / (1_000_000 + own.1 as u128) / 1000) as u64;
+        let mut by_size: Vec<&ChanRoom> = rooms.iter().collect();
+        by_size.sort_by(|a, b| b.room_msat.cmp(&a.room_msat));
+        let (mut left, mut out) = (total_sats, Vec::new());
+        for r in by_size { let take = left.min(fill(r.room_msat)); if take > 0 { out.push(part(r.scid, take)); left -= take; } }
+        if left == 0 { Some(out) } else { None }
+    }
+    // the sending wallet of 2026-12-02: four channels to its provider. The largest's room is read back from the plan
+    // it made (99,880 sats delivered with one fee of 1000 ppm: about 99,980 sats); the others from the provider's own
+    // list of that hour, less the same share.
+    const A: u64 = 5;   // made-up channel ids, in the order of size the real ones had among the four
+    const B: u64 = 6;
+    const C: u64 = 3;
+    const D: u64 = 4;
+    fn field_rooms() -> Vec<ChanRoom> { vec![room(A, 99_980_000), room(B, 75_585_000), room(C, 51_731_000), room(D, 50_000_000)] }
+    const UM: &[(u64, u64)] = &[(0, 1000)];   // the second provider's fee on the way: 1000 ppm, no base
+    const OWN: (u64, u64) = (0, 1000);        // the wallet's own provider's
+
+    #[test]
+    fn the_field_case_in_the_wallets_own_figures() {
+        // the sending wallet's own record of the two parts: "fwd_msat=99979880 lsp_fee_msat=99979" · "fwd_msat=20140120 lsp_fee_msat=20140"
+        assert_eq!(need(99_880_000, UM, OWN), 99_979_880 + 99_979);
+        assert_eq!(need(20_120_000, UM, OWN), 20_140_120 + 20_140);
+        assert_eq!(plan(120_000, &field_rooms(), OWN).unwrap(), vec![part(A, 99_880), part(B, 20_120)], "the plan of that send");
+        let n = needs_of(&[part(A, 99_880), part(B, 20_120)], UM, OWN);
+        assert_eq!(mpp_parts_that_cannot_leave(&n, &field_rooms()), vec![PartStop::Over { scid: A, need_msat: 100_079_859, room_msat: 99_980_000 }],
+            "part 1 is over its channel by 99,859 msat; part 2 can leave — and did, alone");
+        assert_eq!(mpp_stop_words(&mpp_parts_that_cannot_leave(&n, &field_rooms())), MPP_DOES_NOT_FIT);
+    }
+
+    #[test]
+    fn the_120_000_of_the_field_case_is_re_sized_once_and_then_fits() {
+        let first = vec![part(A, 99_880), part(B, 20_120)];
+        let refit = match mpp_refit_for_fees(&needs_of(&first, UM, OWN), &field_rooms(), 0) { MppFeeFit::Refit { parts, .. } => parts, o => panic!("{:?}", o) };
+        assert_eq!(refit, vec![part(A, 99_778), part(B, 20_222)]);
+        assert_eq!(total(&refit), 120_000_000, "the invoice's amount, to the sat");
+        let n2 = needs_of(&refit, UM, OWN);
+        assert!(n2[0].need_msat <= 99_980_000 && n2[0].need_msat > 99_970_000, "part 1 now needs {} msat of 99,980,000", n2[0].need_msat);
+        assert_eq!(mpp_refit_for_fees(&n2, &field_rooms(), 0), MppFeeFit::Fits);
+        assert_eq!(settle(first, &field_rooms(), UM, OWN).unwrap().1, 1, "one round");
+    }
+
+    #[test]
+    fn the_125_000_of_the_field_case_too() {
+        let (parts, rounds) = settle(plan(125_000, &field_rooms(), OWN).unwrap(), &field_rooms(), UM, OWN).unwrap();
+        assert_eq!((total(&parts), rounds), (125_000_000, 1));
+        assert_eq!(parts, vec![part(A, 99_778), part(B, 25_222)]);
+    }
+
+    #[test]
+    fn a_payment_whose_parts_fit_is_left_exactly_as_it_is() {
+        // between two wallets of ONE provider there is one fee: the plan's own sizes fit, and nothing is touched
+        let p = plan(120_000, &field_rooms(), OWN).unwrap();
+        assert_eq!(mpp_refit_for_fees(&needs_of(&p, &[], OWN), &field_rooms(), 0), MppFeeFit::Fits);
+        assert_eq!(settle(p.clone(), &field_rooms(), &[], OWN).unwrap(), (p, 0));
+        // and every amount the plan can lay over these channels, 250 sats apart
+        let mut t = 100_000u64;
+        while let Some(p) = plan(t, &field_rooms(), OWN) { assert_eq!(mpp_refit_for_fees(&needs_of(&p, &[], OWN), &field_rooms(), 0), MppFeeFit::Fits, "{} sats", t); t += 250; }
+        assert!(t > 276_000, "the sweep reached the most the plan lays: {}", t);
+    }
+
+    #[test]
+    fn what_is_taken_off_goes_to_a_channel_without_a_part_when_those_with_one_are_full() {
+        // the plan fills A and B to their one-fee sizes; with two fees both are over; C takes what comes off
+        let rooms = field_rooms();
+        let p = plan(175_388, &rooms, OWN).unwrap();
+        assert_eq!(p.len(), 2, "{:?}", p);
+        let (parts, rounds) = settle(p, &rooms, UM, OWN).unwrap();
+        assert_eq!(total(&parts), 175_388_000);
+        assert_eq!((parts.len(), parts[2].scid), (3, C), "a third part, on the roomiest channel without one: {:?}", parts);
+        assert!(rounds <= MPP_FEE_REFITS_MAX);
+        all_leave(&parts, &rooms, UM, OWN);
+    }
+
+    #[test]
+    fn a_payment_that_cannot_fit_is_refused_with_the_most_that_does() {
+        // every channel filled to its one-fee size: with two fees there is nowhere to lay what comes off
+        let rooms = field_rooms();
+        let mut t = 277_500u64;
+        let p = loop { if let Some(p) = plan(t, &rooms, OWN) { break p; } t -= 1; };
+        assert_eq!(p.len(), 4);
+        let asked = total(&p);
+        let most = match mpp_refit_for_fees(&needs_of(&p, UM, OWN), &rooms, 0) { MppFeeFit::Exceeds { sendable_msat } => sendable_msat, o => panic!("{:?}", o) };
+        assert!(most < asked && most > asked - 600_000, "asked {} msat, the most that fits {} msat", asked, most);
+        // the named figure is itself sendable: a payment of it, planned the same way, settles
+        let (parts, _) = settle(plan(most / 1000, &rooms, OWN).unwrap(), &rooms, UM, OWN).expect("the named figure must fit");
+        assert_eq!(total(&parts), most);
+        all_leave(&parts, &rooms, UM, OWN);
+        // the wallet user's own fee margin comes off the figure, as it does off "can send"
+        assert_eq!(mpp_refit_for_fees(&needs_of(&p, UM, OWN), &rooms, 50), MppFeeFit::Exceeds { sendable_msat: most - 50_000 });
+    }
+
+    #[test]
+    fn base_fees_on_the_way_settle_within_the_rounds() {
+        // a second provider with a base fee of 1 sat and 1500 ppm, the wallet's own with 1 sat and 1000 ppm
+        let (after, own): (&[(u64, u64)], (u64, u64)) = (&[(1_000, 1500)], (1_000, 1000));
+        for t in [101_000u64, 120_000, 150_000, 175_000, 200_000, 250_000, 270_000] {
+            let (parts, rounds) = settle(plan(t, &field_rooms(), own).unwrap(), &field_rooms(), after, own).unwrap_or_else(|e| panic!("{} sats: {:?}", t, e));
+            assert_eq!(total(&parts), t * 1000);
+            assert!(rounds <= MPP_FEE_REFITS_MAX, "{} sats took {} rounds", t, rounds);
+            assert!(parts.iter().all(|p| p.part_msat % 1000 == 0), "whole sats");
+            all_leave(&parts, &field_rooms(), after, own);
+        }
+    }
+
+    #[test]
+    fn a_very_small_part_with_a_base_fee_does_not_shrink_the_other_channels() {
+        // 5 sats over the largest channel's one-fee size: the second part is 5 sats, and with a base fee of 1 sat at
+        // each of two providers its fee is 40 % of it. The rate is read from the LARGEST part, so the 5-sat part's
+        // base is its own and the other channels keep their room.
+        let (after, own): (&[(u64, u64)], (u64, u64)) = (&[(1_000, 1000)], (1_000, 1000));
+        let rooms = field_rooms();
+        let p = plan(99_884, &rooms, own).unwrap();
+        assert_eq!(p, vec![part(A, 99_879), part(B, 5)]);
+        assert_eq!(need(5_000, after, own), 7_011, "5 sats need 7.011 on the channel");
+        let (parts, rounds) = settle(p, &rooms, after, own).unwrap();
+        assert_eq!((total(&parts), parts.len()), (99_884_000, 2));
+        assert!(parts[0].part_msat > 99_770_000, "the large part gives up only its own overshoot: {:?}", parts);
+        assert!(rounds <= MPP_FEE_REFITS_MAX);
+        all_leave(&parts, &rooms, after, own);
+    }
+
+    #[test]
+    fn every_amount_from_the_largest_channel_up_settles_or_is_refused_whole() {
+        // a sweep, 250 sats apart, with three forwarding nodes after the provider: no amount ends half-sized
+        let after: &[(u64, u64)] = &[(0, 1000), (1_000, 300), (0, 2500)];
+        let rooms = field_rooms();
+        let (mut fits, mut refused, mut t) = (0, 0, 99_000u64);
+        while let Some(p) = plan(t, &rooms, OWN) {
+            match settle(p, &rooms, after, OWN) {
+                Ok((parts, _)) => { fits += 1; assert_eq!(total(&parts), t * 1000); all_leave(&parts, &rooms, after, OWN); }
+                Err(MppFeeFit::Exceeds { sendable_msat }) => { refused += 1; assert!(sendable_msat / 1000 < t, "{} sats refused, {} named", t, sendable_msat / 1000); }
+                Err(o) => panic!("{} sats did not settle in the rounds: {:?}", t, o),
+            }
+            t += 250;
+        }
+        assert!(fits > 600 && refused > 0, "{} settled, {} refused", fits, refused);
+    }
+
+    #[test]
+    fn a_channel_with_no_room_left_takes_nothing() {
+        let rooms = vec![room(A, 99_980_000), room(B, 1_500)];   // B: under the margin
+        match mpp_refit_for_fees(&needs_of(&[part(A, 99_880)], UM, OWN), &rooms, 0) {
+            MppFeeFit::Exceeds { sendable_msat } => assert_eq!(sendable_msat, 99_778_000),
+            o => panic!("{:?}", o),
+        }
+    }
+
+    #[test]
+    fn a_part_below_the_least_its_channel_sends_is_raised_to_it() {
+        // B sends nothing below 2,503 sats right now (LDK's rule for small payments in flight, v391); the plan put
+        // 120 sats on it. One provider on the way: the large part could leave, the small one could not.
+        let rooms = vec![room(A, 99_980_000), ChanRoom { scid: B, alias: None, room_msat: 75_585_000, min_msat: 2_503_000 }];
+        let p = vec![part(A, 99_880), part(B, 120)];
+        let n = needs_of(&p, &[], OWN);
+        assert_eq!(mpp_parts_that_cannot_leave(&n, &rooms), vec![PartStop::Under { scid: B, need_msat: 120_120, min_msat: 2_503_000 }]);
+        assert_eq!(mpp_stop_words(&mpp_parts_that_cannot_leave(&n, &rooms)), MPP_PART_TOO_SMALL);
+        let (parts, rounds) = settle(p, &rooms, &[], OWN).unwrap();
+        assert_eq!(parts, vec![part(A, 97_497), part(B, 2_503)]);
+        assert_eq!((total(&parts), rounds), (100_000_000, 1));
+        // with no part large enough to give the difference, it is refused whole
+        let rooms2 = vec![ChanRoom { scid: A, alias: None, room_msat: 3_000_000, min_msat: 2_503_000 }, ChanRoom { scid: B, alias: None, room_msat: 75_585_000, min_msat: 2_503_000 }];
+        assert!(matches!(mpp_refit_for_fees(&needs_of(&[part(A, 2_900), part(B, 120)], &[], OWN), &rooms2, 0), MppFeeFit::Exceeds { .. }));
+    }
+
+    #[test]
+    fn several_parts_on_one_channel_are_counted_together_and_not_re_sized() {
+        // the receiving wallet's sizes over one channel of ours (v368): 269,029 + 150,973 on channel 7
+        let p = vec![part(7, 269_029), part(7, 150_973)];
+        let wide = vec![room(7, 600_000_000)];
+        assert_eq!(mpp_refit_for_fees(&needs_of(&p, UM, OWN), &wide, 0), MppFeeFit::Fits);
+        let tight = vec![room(7, 420_500_000), room(8, 90_000_000)];   // enough for the parts, not for their fees
+        let stops = mpp_parts_that_cannot_leave(&needs_of(&p, UM, OWN), &tight);
+        assert_eq!(stops, vec![PartStop::Over { scid: 7, need_msat: need(269_029_000, UM, OWN) + need(150_973_000, UM, OWN), room_msat: 420_500_000 }]);
+        assert_eq!(mpp_refit_for_fees(&needs_of(&p, UM, OWN), &tight, 0), MppFeeFit::Exceeds { sendable_msat: 0 });
+    }
+
+    #[test]
+    fn a_part_on_a_channel_that_is_gone_stops_the_set_and_a_channel_is_known_by_its_alias() {
+        let rooms = vec![ChanRoom { scid: A, alias: Some(77), room_msat: 99_980_000, min_msat: 1_000 }];
+        assert!(mpp_parts_that_cannot_leave(&[PartNeed { scid: 77, part_msat: 50_000_000, need_msat: 50_100_000 }], &rooms).is_empty());
+        let stops = mpp_parts_that_cannot_leave(&[PartNeed { scid: 77, part_msat: 50_000_000, need_msat: 50_100_000 }, PartNeed { scid: 9, part_msat: 1_000_000, need_msat: 1_002_000 }], &rooms);
+        assert_eq!(stops, vec![PartStop::NoChannel { scid: 9 }]);
+        assert_eq!(mpp_stop_words(&stops), MPP_CHANNEL_NOT_READY);
+        // its sats are laid on the channel that is there
+        match mpp_refit_for_fees(&[PartNeed { scid: 77, part_msat: 50_000_000, need_msat: 50_100_000 }, PartNeed { scid: 9, part_msat: 1_000_000, need_msat: 1_002_000 }], &rooms, 0) {
+            MppFeeFit::Refit { parts, .. } => assert_eq!(parts, vec![part(77, 51_000)]),
+            o => panic!("{:?}", o),
+        }
+    }
+
+    #[test]
+    fn what_a_built_path_needs_is_read_from_the_path() {
+        use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
+        let pk = PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[7u8; 32]).unwrap());
+        let hop = |scid: u64, fee_msat: u64| RouteHop { pubkey: pk, node_features: NodeFeatures::empty(), short_channel_id: scid,
+            channel_features: ChannelFeatures::empty(), fee_msat, cltv_expiry_delta: 80, maybe_announced_channel: false };
+        // the first part of the field case as build_mpp_path made it: the wallet's hop carries its provider's fee,
+        // the next the second provider's, the last the part itself
+        let path = Path { hops: vec![hop(A, 99_979), hop(111, 99_880), hop(222, 99_880_000)], blinded_tail: None };
+        assert_eq!(mpp_need_of_path(&path), PartNeed { scid: A, part_msat: 99_880_000, need_msat: 100_079_859 });
+    }
+
+    #[test]
+    fn the_words_and_the_figures_the_design_names() {
+        assert_eq!((MPP_FEE_MARGIN_MSAT, MPP_FEE_REFITS_MAX), (2_000, 2));
+        assert_eq!(MPP_DOES_NOT_FIT, "this payment does not fit your channels once every fee on the way is counted — nothing was sent");
+        assert!(MPP_PART_TOO_SMALL.ends_with("nothing was sent") && MPP_CHANNEL_NOT_READY.ends_with("nothing was sent"));
     }
 }
 
@@ -1161,6 +1658,8 @@ impl LijNode {
             pool_channels: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pool_drops: Arc::new(Mutex::new(std::collections::HashSet::new())),
             never_funded: Arc::new(Mutex::new(crate::jit_funding::load_never_funded(&*storage))),   // v363
+            parts_wait: Arc::new(Mutex::new(crate::parts_wait::load(&*storage))),   // v403
+            parts_linked_since: Arc::new(Mutex::new(None)),   // v403
             jit_audit_drops: Arc::new(Mutex::new(Vec::new())),   // v364
             #[allow(deprecated)]
             closed_channel_watcher: crate::closed_channel_watcher::ClosedChannelWatcher::new(),
@@ -1414,7 +1913,7 @@ impl LijNode {
             // Step C.2: minimum_depth=1 for fast UX. Reorg risk at depth 1 is
             // minimal on modern Bitcoin; channel funds are not at risk on
             // reorg, only channel state (which can be re-established). Matches
-            // the channelpolicy daemon on UM890 which sets min_accept_depth=1
+            // the channelpolicy daemon on LiJ-Node which sets min_accept_depth=1
             // for wallet-class peers. Both directions now converge at 1 conf.
             c.channel_handshake_config.minimum_depth = 1;
             c.channel_handshake_config.commit_upfront_shutdown_pubkey = false;   // v395 (DP 2026-11-26 13:50, 2026-11-27 15:38): THE CLOSING ADDRESS IS CHOSEN AT THE CLOSE — no address is fixed in a new channel at its opening; when a cooperative close begins LDK asks the signer (signer.rs get_shutdown_scriptpubkey: the next address of the 12 words, the same counter). Channels open before v395 keep the address fixed at their opening. Tests: the LDK copy's lij_close_script_tests.rs; signer.rs v395_…
@@ -1620,6 +2119,8 @@ impl LijNode {
             pool_channels: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pool_drops: Arc::new(Mutex::new(std::collections::HashSet::new())),
             never_funded: Arc::new(Mutex::new(crate::jit_funding::load_never_funded(&*storage))),   // v363
+            parts_wait: Arc::new(Mutex::new(crate::parts_wait::load(&*storage))),   // v403
+            parts_linked_since: Arc::new(Mutex::new(None)),   // v403
             jit_audit_drops: Arc::new(Mutex::new(Vec::new())),   // v364
             #[allow(deprecated)]
             closed_channel_watcher: crate::closed_channel_watcher::ClosedChannelWatcher::new(),
@@ -1765,7 +2266,7 @@ impl LijNode {
                 // Step C.2: minimum_depth=1 for fast UX. Reorg risk at depth 1
                 // is minimal on modern Bitcoin; channel funds are not at risk
                 // on reorg, only channel state (which can be re-established).
-                // Matches the channelpolicy daemon on UM890 which sets
+                // Matches the channelpolicy daemon on LiJ-Node which sets
                 // min_accept_depth=1 for wallet-class peers. Step C.4 will
                 // delete the synthetic-tip block in background_tick now that
                 // depth=1 makes it provably unnecessary.
@@ -2479,6 +2980,9 @@ impl LijNode {
     /// calls it every tick; lij-wasm also runs it on the turn after inbound
     /// bytes. Returns whether any event was seen (the tick folds that into its
     /// persistence decision; an early caller flags manager_dirty instead).
+    /// v402: the waiting HTLCs are processed at the START of the pass as well as
+    /// at its end, so a payment that has just arrived is claimed by the same pass
+    /// (see the call below).
     pub fn process_channel_events(&self) -> LijResult<bool> {
         use std::sync::atomic::{AtomicBool, Ordering};
         let _perf = crate::perf::step_scope("lightning: handle events");   // v379
@@ -2494,6 +2998,20 @@ impl LijNode {
         // closure so the sender learns in a second instead of after expiry.
         let hashes_to_fail: std::sync::Mutex<Vec<lightning::types::payment::PaymentHash>> =
             std::sync::Mutex::new(Vec::new());
+        // v402 (S74 Wed 2026-12-02, DP 08:49 "What is your proposal for engine v402", 09:39 "Go."): THE WAITING HTLCs
+        // ARE ALSO PROCESSED BEFORE THE EVENTS ARE READ. The library makes a received payment's PaymentClaimable while
+        // it processes the waiting HTLCs. This pass read the events first and processed the HTLCs last, so a payment
+        // that had just arrived got its PaymentClaimable at the END of the pass that followed its bytes and was
+        // claimed only by the NEXT pass -- the next inbound bytes or the 1-second tick. Seen on four payments between
+        // his two phones (the receiving wallet's console tape against its provider's journal, 2026-12-02): the
+        // payment lay 0.42, 0.15, 0.89 and 0.21 s in the wallet before it was claimed. With this call the
+        // PaymentClaimable is made first and the SAME pass claims the payment (or fails it back). The order in which
+        // events are handled is as before: the library puts a new event behind the events already waiting. No
+        // persistence step is moved: an early pass could already follow an early pass with no tick between them.
+        // The call at the end STAYS: it sends back what this pass fails and does all it did before. Played with the
+        // library's own test tools, old order against new, in patches/lightning/src/ln/lij_claim_same_pass_tests.rs
+        // (a payment, a payment the wallet fails back, a payment over a channel just opened without confirmations).
+        cm.process_pending_htlc_forwards();
         cm.process_pending_events(&|event| -> Result<(), lightning::events::ReplayEvent> {
             log::info!("[Event] {:?}", event);
             event_seen.store(true, Ordering::Relaxed);
@@ -3374,6 +3892,7 @@ impl LijNode {
     pub fn background_tick(&self, tick_count: u64) -> LijResult<()> {
         use std::sync::atomic::{AtomicBool, Ordering};
         if tick_count <= 1 || tick_count % 60 == 0 { let _ = self.apply_dust_cap_to_open_channels(); }   // v391
+        if tick_count % PARTS_LOOK_EVERY_TICKS == 0 { self.parts_look(); }   // v403: before the event pass, so a return it asks for goes out with this tick's pass
 
         let pm = self.peer_manager()?;
         let cm = self.channel_manager.as_ref()
@@ -5747,6 +6266,43 @@ impl LijNode {
     // or the sender voided it). The recipient: a link's key is verified against its hash, the hash
     // is registered as an inbound for the window, and the key goes into the LNURLp pool so the
     // claim path claims the provider's delivery with it. Records and keys ride in the state blob.
+    // ── v403: the parts of a payment that wait for the rest (parts_wait.rs) ──
+    /// One look (every PARTS_LOOK_EVERY_TICKS ticks of the page): what the library holds incomplete, the time, and
+    /// whether a channel is usable go to the rule; what it names is returned through the library's own steps
+    /// (`lij_fail_incomplete_mpp` — the third tick's reason). Never in the way of the tick: a lock that cannot be
+    /// had, or a book that cannot be written, is logged and the tick goes on.
+    fn parts_look(&self) {
+        let cm = match self.channel_manager.as_ref() { Some(c) => c, None => return };
+        let now = current_time_secs();
+        let usable = cm.list_channels().iter().any(|c| c.is_usable);
+        let linked_since = match self.parts_linked_since.lock() {
+            Ok(mut l) => { if !usable { *l = None; } else if l.is_none() { *l = Some(now); } *l }
+            Err(_) => return,
+        };
+        let held: Vec<(String, u64, u64, usize)> = cm.lij_incomplete_mpp().into_iter()
+            .map(|(h, got, total, parts)| (hex::encode(h.0), got, total, parts)).collect();
+        let mut book = match self.parts_wait.lock() { Ok(b) => b, Err(_) => return };
+        if held.is_empty() && book.is_empty() { return; }   // the usual case: nothing waits, nothing is read or written
+        let found = crate::parts_wait::look(&mut book, &held, now, linked_since);
+        for hash_hex in &found.send_back {
+            let mut h = [0u8; 32];
+            if hex::decode_to_slice(hash_hex, &mut h).is_err() { continue; }
+            let w = book.get(hash_hex).cloned();
+            if cm.lij_fail_incomplete_mpp(&lightning::types::payment::PaymentHash(h)) {
+                if let Some(w) = w {
+                    log::warn!("[parts] returned to the sender: {} — {} of {} msat had arrived in {} part(s), first seen {} s ago; the rest did not come",
+                        &hash_hex[..16], w.got_msat, w.total_msat, w.parts, now.saturating_sub(w.first_seen));
+                }
+            }
+        }
+        if found.changed { crate::parts_wait::save(&*self.storage, &book); }
+    }
+    /// For the page: the payments of which a part has arrived and the rest has not —
+    /// `[{"hash","got_msat","total_msat","parts","first_seen"}]`, the oldest first.
+    pub fn parts_waiting_json(&self) -> String {
+        match self.parts_wait.lock() { Ok(b) => crate::parts_wait::to_json(&b), Err(_) => "[]".to_string() }
+    }
+
     // ── v386: the end of every sent payment (sent_log.rs) ──
     fn sent_log_load(&self) -> std::collections::HashMap<String, crate::sent_log::SentEnd> {
         match self.storage.get(KEY_SENT_LOG) {
@@ -6389,7 +6945,7 @@ impl LijNode {
         let duration_since_epoch = std::time::Duration::from_secs(current_time_secs());
 
         // LSP fallback fees if counterparty.forwarding_info is None.
-        // Verified from `lncli feereport` on UM890: LiJ-Node uses LND
+        // Verified from `lncli feereport` on the provider's node: LiJ-Node uses LND
         // defaults (1 sat base, 1 ppm, 80 blocks CLTV delta).
         let lsp_default_fee_base_msat: u32     = 1000;
         let lsp_default_fee_proportional: u32  = 1;
@@ -7401,6 +7957,44 @@ impl LijNode {
         sum.saturating_sub(FEE_MARGIN_SATS.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// v403 (A, B): every usable channel of the wallet's to its provider, with the two figures LDK's send_htlc
+    /// refuses an HTLC by — read as mpp_plan reads the channels (the same filter, the same id).
+    pub fn mpp_rooms(&self) -> LijResult<Vec<ChanRoom>> {
+        use bitcoin::secp256k1::PublicKey;
+        let cm = self.channel_manager.as_ref()
+            .ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
+        let lsp_pubkey_hex = self.active_lsp.as_ref()
+            .map(|a| a.info.pubkey.clone())
+            .ok_or_else(|| LijError::Payment("No active LSP — cannot read the channels".into()))?;
+        let lsp_pubkey = PublicKey::from_slice(&hex::decode(&lsp_pubkey_hex)
+            .map_err(|e| LijError::Payment(format!("LSP pubkey hex: {:?}", e)))?)
+            .map_err(|e| LijError::Payment(format!("LSP PublicKey: {:?}", e)))?;
+        Ok(cm.list_channels().iter()
+            .filter(|c| c.counterparty.node_id == lsp_pubkey)
+            .filter(|c| c.is_usable)
+            .filter_map(|c| {
+                let scid = c.short_channel_id.or(c.outbound_scid_alias)?;
+                Some(ChanRoom {
+                    scid,
+                    alias: c.outbound_scid_alias,
+                    room_msat: c.outbound_capacity_msat.min(c.next_outbound_htlc_limit_msat),
+                    min_msat: c.next_outbound_htlc_minimum_msat,
+                })
+            })
+            .collect())
+    }
+
+    /// v403 (D): does LDK still hold this sent payment — a part of it out on a channel? True while it is listed as
+    /// pending or as abandoned (an abandoned payment stays listed until its last HTLC has come back).
+    pub fn payment_still_out(&self, payment_id: lightning::ln::channelmanager::PaymentId) -> bool {
+        use lightning::ln::channelmanager::RecentPaymentDetails as RPD;
+        let cm = match self.channel_manager.as_ref() { Some(c) => c, None => return false };
+        cm.list_recent_payments().iter().any(|p| match p {
+            RPD::Pending { payment_id: id, .. } | RPD::Abandoned { payment_id: id, .. } => *id == payment_id,
+            _ => false,
+        })
+    }
+
     fn mpp_plan(&self, total_amount_msat: u64) -> LijResult<Vec<MppPart>> {
         use bitcoin::secp256k1::PublicKey;
         let cm = self.channel_manager.as_ref()
@@ -7564,6 +8158,21 @@ impl LijNode {
         let total_msat: u64 = paths.iter()
             .map(|p| p.hops.last().map(|h| h.fee_msat).unwrap_or(0))
             .sum();
+        // v403 (A): A PAYMENT IN PARTS OF WHICH ONE PART CANNOT LEAVE IS NOT SENT AT ALL. LDK hands each part to its
+        // channel on its own: a part its channel refuses fails here while the others leave, and those then wait at
+        // the receiving wallet for a rest that never comes (the field case of 2026-12-02, mpp_parts_that_cannot_leave).
+        // The check is LDK's own two figures for each channel, read now, against the very paths about to be sent.
+        // Nothing has been handed to LDK at this point: no payment to abandon, nothing on its way.
+        {
+            let rooms = self.mpp_rooms()?;
+            let needs: Vec<PartNeed> = paths.iter().map(mpp_need_of_path).collect();
+            let stops = mpp_parts_that_cannot_leave(&needs, &rooms);
+            if !stops.is_empty() {
+                log::warn!("MPP: NOT SENT — {} of {} part(s) cannot leave the wallet: {:?}", stops.len(), needs.len(), stops);
+                return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None,
+                    error: Some(mpp_stop_words(&stops).to_string()) });
+            }
+        }
         let route = Route { paths, route_params: None };
         log::info!("MPP send: {} shard(s), ~{} msat delivered total",
             route.paths.len(), total_msat);
@@ -7596,7 +8205,8 @@ impl LijNode {
         &self,
         responses: Vec<(String, u64)>,
         bolt11: &str,
-    ) -> LijResult<(PaymentResult, lightning::ln::channelmanager::PaymentId)> {
+        may_refit: bool,
+    ) -> LijResult<MppSend> {
         let invoice = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>()
             .map_err(|e| LijError::Payment(format!("Invalid invoice: {:?}", e)))?;
         // v187 (S27, DP-approved): payment_parameters_from_invoice ERRORS on
@@ -7630,11 +8240,38 @@ impl LijNode {
             let path = self.build_mpp_path(resp, *scid, final_cltv_delta)?;
             paths.push(path);
         }
+        // v403 (B): THE PARTS AGAINST THEIR CHANNELS WITH EVERY FEE OF THEIR ROUTE. The plan sized each part with
+        // room for the wallet's own provider's fee alone; the routes just answered say what each part really needs
+        // (mpp_need_of_path, from the paths built above). Parts that fit go on exactly as before. Parts that do not
+        // are re-sized (mpp_refit_for_fees) and handed back — nothing is sent — so that the caller asks the routes
+        // again for the new sizes; `may_refit` false: the rounds are used up, and the payment is refused whole.
+        {
+            let rooms = self.mpp_rooms()?;
+            let needs: Vec<PartNeed> = paths.iter().map(mpp_need_of_path).collect();
+            let margin = FEE_MARGIN_SATS.load(std::sync::atomic::Ordering::Relaxed);
+            match mpp_refit_for_fees(&needs, &rooms, margin) {
+                MppFeeFit::Fits => {}
+                MppFeeFit::Refit { parts, .. } if may_refit => {
+                    log::info!("MPP fit (v403): with every fee of its route counted, not every part can leave its channel: {:?} — nothing sent; re-sized to {:?}",
+                        mpp_parts_that_cannot_leave(&needs, &rooms),
+                        parts.iter().map(|p| (p.scid, p.part_msat / 1000)).collect::<Vec<_>>());
+                    return Ok(MppSend::Refit(parts));
+                }
+                MppFeeFit::Refit { most_msat, .. } => {
+                    log::warn!("MPP fit (v403): the parts still do not fit after {} re-sizing round(s): {:?} — nothing sent", MPP_FEE_REFITS_MAX, mpp_parts_that_cannot_leave(&needs, &rooms));
+                    return Ok(MppSend::DoesNotFit { sendable_msat: most_msat });
+                }
+                MppFeeFit::Exceeds { sendable_msat } => {
+                    log::warn!("MPP fit (v403): the payment does not fit the wallet's channels with every fee of its routes counted: {:?} — nothing sent; the most that fits: {} msat", mpp_parts_that_cannot_leave(&needs, &rooms), sendable_msat);
+                    return Ok(MppSend::DoesNotFit { sendable_msat });
+                }
+            }
+        }
         log::info!("MPP: assembled {} shard path(s); submitting as one payment", paths.len());
         // v160: hand the payment_id back so lib.rs can poll settlement —
         // submission alone is NOT success (review 1.1).
         self.send_assembled_mpp(paths, payment_hash, recipient_onion, payment_id)
-            .map(|r| (r, payment_id))
+            .map(|r| MppSend::Sent(r, payment_id))
     }
 
     /// v368: the provider answered "no route" with the part sizes that fit the receiving wallet's channels
@@ -10217,7 +10854,7 @@ fn parse_lnd_route_response(json: &str, final_cltv_delta: u32) -> LijResult<Rout
             // any-length route (1 hop or 8+ hops) since this represents the
             // destination's requirement, not a routing hop's.
             // v279 (S49, the address send from an LSP-2 wallet — six invoices refused
-            // 0x400f at the UM890): this rule must come FIRST. A one-hop route from
+            // 0x400f at LiJ-Node): this rule must come FIRST. A one-hop route from
             // the LSP (the LSP is the destination's direct peer) is also hop 0, and
             // the first-hop rule below used to win, handing the destination the
             // LSP's forwarding delta (80) where its invoice asked 144.

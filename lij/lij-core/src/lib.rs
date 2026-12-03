@@ -21,6 +21,7 @@ pub mod lsp;
 pub mod lsps2;
 pub mod node;
 pub mod push;   // v280 (S49): Push Key — the pure half (link, pair, records)
+pub mod parts_wait;   // v403 (S74): the parts of a payment that wait for the rest, and when they go back — by the clock
 pub mod peer;
 pub mod persist;
 pub mod channel_state_file;   // v365 (S68): the channel state file — the manager and the channel records in one 65,531-byte encrypted file (BOLT #1110's size), with the spill rule

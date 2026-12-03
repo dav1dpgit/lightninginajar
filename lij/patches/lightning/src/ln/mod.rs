@@ -111,6 +111,16 @@ mod lij_close_into_tests;
 #[cfg(test)]
 #[allow(unused_mut)]
 mod lij_fixed_close_fee_tests;
+// LiJ (engine v402, 2026-12-02): the wallet's event pass processes the waiting HTLCs before it reads the events, so
+// an arrived payment is claimed by the same pass. Tests only; no line of the library is changed for them.
+#[cfg(test)]
+#[allow(unused_mut)]
+mod lij_claim_same_pass_tests;
+// LiJ (engine v403, S74): an incomplete payment in parts — listed, and returned for one hash by the wallet's own clock
+// (`lij_incomplete_mpp`, `lij_fail_incomplete_mpp` in channelmanager.rs). The tests of those two additions.
+#[cfg(test)]
+#[allow(unused_mut)]
+mod lij_parts_return_tests;
 #[cfg(test)]
 #[allow(unused_mut)]
 mod offers_tests;

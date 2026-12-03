@@ -259,7 +259,7 @@ design item for full terminus compliance.
    -open posture: no-anchors/static-remotekey DEFAULT, anchors per-
    channel opt-in flag; wallet UX: single-address opt-in + anchors
    "advanced" toggle. Verifies attached: (i) zero-conf JIT × no-anchors
-   negotiability on the UM890's LND; (ii) one-allocator invariant —
+   negotiability on the provider's LND; (ii) one-allocator invariant —
    receive-address minting shares the persisted counter.
 4. Lease protocol (punctuality layer): wallet TTL picker + onboarding
    offer/decline-warning per DP rulings + adapter lease table + LIJOX
@@ -271,7 +271,7 @@ design item for full terminus compliance.
 ## Verify at the desk
 - Blob CONTENTS enumeration (exactly what prepare_backup snapshots).
 - Pull round-trip test against the live Worker.
-- LND stale-reestablish behavior on the UM890 (auto-close vs error-wait).
+- LND stale-reestablish behavior on the provider's node (auto-close vs error-wait).
 - LSP-close user-output script today (channel key vs direct address) —
   grounds the 2nd-class "sweep vs direct" sentences.
 - Different-seed-over-surviving-monitors behavior (queued earlier).
