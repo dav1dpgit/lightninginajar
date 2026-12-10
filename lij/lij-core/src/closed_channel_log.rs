@@ -160,6 +160,13 @@ pub struct ClosedChannelRecord {
     /// cooperative closes (which pay BIP84 directly, with no separate sweep).
     /// Forward-compatible Option (older records deserialize to None).
     pub sweep_txid_hex: Option<String>,
+    /// v407 (S76, DP 2026-12-08 "the wrong sweepID fix—do that in the next engine build"): the version of the rule
+    /// under which `sweep_txid_hex` was recorded, or under which a recorded id was checked again
+    /// (closed_channel_watcher::look_for_sweep). None on every record written before v407: such a record's id is
+    /// checked once against the rule and taken away when it does not hold — on 2026-12-07 a field record carried the
+    /// PROVIDER's transaction (moving the provider's own output of the close) as this wallet's sweep.
+    #[serde(default)]
+    pub sweep_rule_ver: Option<u8>,
     /// S45: raw hex of the cooperative closing transaction THIS wallet signed
     /// and broadcast (taken from the broadcaster's ring at ChannelClosed time),
     /// so a restart can hold LDK's commitment broadcast and rebroadcast this.
@@ -196,6 +203,9 @@ pub struct ClosedChannelRecord {
 /// Append-only log of closed channels.
 /// v278: the current backfill rule's version.
 pub const OWNED_BACKFILL_VER: u8 = 2;
+
+/// v407: the current version of the rule that says which transaction is a close's sweep.
+pub const SWEEP_RULE_VER: u8 = 1;
 
 /// v278: does this record want the owned-at-close backfill? Only a record with a closing tx that
 /// is not our own commitment; either never given a figure, or given one by an older backfill rule.
@@ -429,6 +439,42 @@ impl ClosedChannelLog {
     }
 }
 
+/// v407: a record for tests here and in closed_channel_watcher (a cooperative close, nothing resolved yet).
+#[cfg(test)]
+pub(crate) fn record_for_tests() -> ClosedChannelRecord {
+    ClosedChannelRecord {
+        channel_id_hex: "a".repeat(64),
+        counterparty_pubkey_hex: Some("b".repeat(66)),
+        reason_description: "user-initiated cooperative close".into(),
+        kind: CloseKind::Cooperative,
+        closed_at_unix_secs: 1_700_000_000,
+        channel_capacity_sats: Some(100_000),
+        terminus_pinned: None,
+        our_reserve_sats: None,
+        our_owned_msat_at_close: None,
+        owned_backfill_done: false,
+        owned_backfill_ver: None,
+        pool_funded: None,
+        move_funded: None,
+        moved_into: None,
+        close_address_fixed_at_open: None,
+        close_address_index: None,
+        funding_height: None,
+        funding_txo_hex: Some("c".repeat(64) + ":0"),
+        closing_txid_hex: None,
+        destination_address: None,
+        sweep_txid_hex: None,
+        sweep_rule_ver: None,
+        coop_close_tx_hex: None,
+        holder_commitment_txid_hex: None,
+        closing_confirmed: false,
+        close_seen_height: None,
+        hold_released: false,
+        cpfp_txid_hex: None,
+        cpfp_last_height: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,37 +515,20 @@ mod tests {
         assert!(!super::backfill_wanted(&r));
     }
 
-    fn sample_record() -> ClosedChannelRecord {
-        ClosedChannelRecord {
-            channel_id_hex: "a".repeat(64),
-            counterparty_pubkey_hex: Some("b".repeat(66)),
-            reason_description: "user-initiated cooperative close".into(),
-            kind: CloseKind::Cooperative,
-            closed_at_unix_secs: 1_700_000_000,
-            channel_capacity_sats: Some(100_000),
-            terminus_pinned: None,
-            our_reserve_sats: None,
-            our_owned_msat_at_close: None,
-            owned_backfill_done: false,
-            owned_backfill_ver: None,
-            pool_funded: None,
-            move_funded: None,
-            moved_into: None,
-            close_address_fixed_at_open: None,
-            close_address_index: None,
-            funding_height: None,
-            funding_txo_hex: Some("c".repeat(64) + ":0"),
-            closing_txid_hex: None,
-            destination_address: None,
-            sweep_txid_hex: None,
-            coop_close_tx_hex: None,
-            holder_commitment_txid_hex: None,
-            closing_confirmed: false,
-            close_seen_height: None,
-            hold_released: false,
-            cpfp_txid_hex: None,
-            cpfp_last_height: None,
-        }
+    fn sample_record() -> ClosedChannelRecord { super::record_for_tests() }
+
+    #[test]
+    fn v407_a_record_from_before_reads_with_no_sweep_rule_version() {
+        let mut r = sample_record();
+        r.sweep_txid_hex = Some("84".repeat(32));
+        let before = serde_json::to_string(&r).unwrap().replace(",\"sweep_rule_ver\":null", "");
+        assert!(!before.contains("sweep_rule_ver"), "the bytes a wallet before v407 holds");
+        let back: ClosedChannelRecord = serde_json::from_str(&before).unwrap();
+        assert_eq!(back.sweep_rule_ver, None);
+        assert_eq!(back.sweep_txid_hex, Some("84".repeat(32)), "the id is kept until the rule has looked at it");
+        r.sweep_rule_ver = Some(SWEEP_RULE_VER);
+        let again: ClosedChannelRecord = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(again.sweep_rule_ver, Some(1));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

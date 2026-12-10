@@ -1,4 +1,4 @@
-# LDK patches — the full diff against upstream `lightning` 0.2.7 (refreshed 2026-12-03, engine v403: two functions ADDED to `src/ln/channelmanager.rs` — `lij_incomplete_mpp`, which reads the payments held as parts that do not yet add up to their total, and `lij_fail_incomplete_mpp`, which returns one such payment to its sender by the steps of the library's own third-tick rule — and one new TEST file, `src/ln/lij_parts_return_tests.rs`, registered in `src/ln/mod.rs` (six tests); no existing line of the library is changed; see the last section below; before that, 2026-12-02, engine v402: TESTS ONLY — one new TEST file, `src/ln/lij_claim_same_pass_tests.rs`, and the lines that register it in `src/ln/mod.rs` (the wallet's event pass played in the order before v402 and in v402's: a payment claimed, a payment failed back, a payment over a channel just opened without confirmations — eight tests); no line of the library is changed; see that section below; before that, 2026-12-01, engine v401: TESTS ONLY — four tests appended to `src/ln/lij_close_into_tests.rs` (what the wallet lists after a move is given up; the library's rule for a channel that asks 1 confirmation and is on record above the library's newest block — three tests); no line of the library is changed; see that section below; before that, 2026-11-29, engine v399: the closing fee fixed before the close begins, `src/ln/channelmanager.rs` and `src/ln/channel.rs`, with the TEST file `src/ln/lij_fixed_close_fee_tests.rs` — see that section below; before that, 2026-11-28, engine v397: one more READ-ONLY mark on a channel as listed, `ChannelDetails::lij_shutdown_script_set` — `src/ln/channel.rs`, `src/ln/channel_state.rs`, and one line in each of the two test/bench constructors of `src/routing/router.rs` — and one new TEST file, `src/ln/lij_close_into_tests.rs`, registered in `src/ln/mod.rs`; no line that signs, sends, routes or closes is changed; see that section below; before that, 2026-11-27, engine v395: one new TEST file, `src/ln/lij_close_script_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, 2026-11-26, engine v394: one new TEST file, `src/ln/lij_move_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, the same day, engine v393: one read-only accessor, `lij_holder_csv()`, in `chain/channelmonitor.rs` — see (9) there, 8 lines; before that refreshed 2026-11-18, engine v376: the hunk LIJ PATCH v376 in `chain/channelmonitor.rs`, its test file and the one line that registers it — see `src/chain/channelmonitor.rs` (8) and `src/ln/lij_own_send_tests.rs` below; before that refreshed 2026-11-17, engine v375, the move from 0.2.6 to 0.2.7; the previous refresh 2026-10-15 at v347 lacked v360's `LijHtlcLeg` / `lij_htlc_legs` hunks — 88 lines)
+# LDK patches — the full diff against upstream `lightning` 0.2.7 (refreshed 2026-12-10, engine v413: BOLT 12 ASYNC PAYMENTS — ONE ARM OF THE LIBRARY'S RECEIVING CODE IS CHANGED in `src/ln/channelmanager.rs` (an async payment for an offer signed with one of this wallet's own keys is taken where the library's own check refuses it; with no key set nothing changes) and thirteen functions are ADDED in six files, with two new TEST files; the summary table below is brought to the library copy as it stands — 32 files, +4299/−42 — and the last section says what each new line is for. Before that — refreshed 2026-12-09, engines v407 and v409: tests and three added functions, in their two sections near the end; before that, 2026-12-07, engine v405: TWO MORE WALL-CLOCK SUBSTITUTIONS, in `src/offers/offer.rs` and `src/offers/refund.rs` — `is_expired()` read `SystemTime::UNIX_EPOCH.elapsed()`, the std clock that wasm32 does not have; the first time a wallet asked a BOLT 12 offer for an invoice (the engine's own gate, in a browser) it trapped with "time not implemented on this platform". The earlier substitutions had missed these two because no wallet had used offers. Before that — refreshed 2026-12-03, engine v403: two functions ADDED to `src/ln/channelmanager.rs` — `lij_incomplete_mpp`, which reads the payments held as parts that do not yet add up to their total, and `lij_fail_incomplete_mpp`, which returns one such payment to its sender by the steps of the library's own third-tick rule — and one new TEST file, `src/ln/lij_parts_return_tests.rs`, registered in `src/ln/mod.rs` (six tests); no existing line of the library is changed; see the last section below; before that, 2026-12-02, engine v402: TESTS ONLY — one new TEST file, `src/ln/lij_claim_same_pass_tests.rs`, and the lines that register it in `src/ln/mod.rs` (the wallet's event pass played in the order before v402 and in v402's: a payment claimed, a payment failed back, a payment over a channel just opened without confirmations — eight tests); no line of the library is changed; see that section below; before that, 2026-12-01, engine v401: TESTS ONLY — four tests appended to `src/ln/lij_close_into_tests.rs` (what the wallet lists after a move is given up; the library's rule for a channel that asks 1 confirmation and is on record above the library's newest block — three tests); no line of the library is changed; see that section below; before that, 2026-11-29, engine v399: the closing fee fixed before the close begins, `src/ln/channelmanager.rs` and `src/ln/channel.rs`, with the TEST file `src/ln/lij_fixed_close_fee_tests.rs` — see that section below; before that, 2026-11-28, engine v397: one more READ-ONLY mark on a channel as listed, `ChannelDetails::lij_shutdown_script_set` — `src/ln/channel.rs`, `src/ln/channel_state.rs`, and one line in each of the two test/bench constructors of `src/routing/router.rs` — and one new TEST file, `src/ln/lij_close_into_tests.rs`, registered in `src/ln/mod.rs`; no line that signs, sends, routes or closes is changed; see that section below; before that, 2026-11-27, engine v395: one new TEST file, `src/ln/lij_close_script_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, 2026-11-26, engine v394: one new TEST file, `src/ln/lij_move_tests.rs`, and the lines that register it in `src/ln/mod.rs` — no line of the library is changed; see that section below; before that, the same day, engine v393: one read-only accessor, `lij_holder_csv()`, in `chain/channelmonitor.rs` — see (9) there, 8 lines; before that refreshed 2026-11-18, engine v376: the hunk LIJ PATCH v376 in `chain/channelmonitor.rs`, its test file and the one line that registers it — see `src/chain/channelmonitor.rs` (8) and `src/ln/lij_own_send_tests.rs` below; before that refreshed 2026-11-17, engine v375, the move from 0.2.6 to 0.2.7; the previous refresh 2026-10-15 at v347 lacked v360's `LijHtlcLeg` / `lij_htlc_legs` hunks — 88 lines)
 
 The engine (`lij/lij-core`, `lij/lij-wasm`) builds against `lij/patches/lightning`, a copy of the `lightning` crate at 0.2.7 with local changes (`lij/Cargo.toml`: `lightning = { path = "patches/lightning" }`). This document is the complete diff, hunk by hunk, with the purpose of each. It supersedes the 0.0.123 edition of this file (engine ≤ v240); the engine moved to 0.2.6 at v241 (2026-09-12) and to 0.2.7 at v375 (2026-11-17: the same hunks, applied to the 0.2.7 source unchanged — no hunk rejected, the sorted change lines identical), and every hunk below is the re-port of a 0.0.123 hunk except one, the re-exposed `force_close_without_broadcasting_txn` (removed upstream in 0.1). To reproduce the diff yourself:
 
@@ -14,34 +14,41 @@ diff -u  lightning-0.2.7/Cargo.toml lij/patches/lightning/Cargo.toml
 
 | file | added | removed |
 |---|---:|---:|
+| `src/blinded_path/message.rs` (v409: a route for an onion message that ends at another node, in the standard form; v412: the path key such a route's message arrives with) | 88 | 0 |
 | `src/chain/chaininterface.rs` | 12 | 0 |
 | `src/chain/channelmonitor.rs` | 232 | 0 |
 | `src/ln/channel.rs` | 44 | 4 |
 | `src/ln/channel_state.rs` | 17 | 0 |
-| `src/ln/channelmanager.rs` (v403 adds two functions: 59 lines) | 114 | 6 |
+| `src/ln/channelmanager.rs` (v403 adds two functions: 59 lines; v409 one: 20; v412 four functions and ONE CHANGED ARM of the receiving code: 78) | 212 | 6 |
+| `src/ln/lij_async_tests.rs` (new file, tests only — v412) | 331 | 0 |
 | `src/ln/lij_claim_same_pass_tests.rs` (new file, tests only — v402) | 321 | 0 |
 | `src/ln/lij_parts_return_tests.rs` (new file, tests only — v403) | 316 | 0 |
 | `src/ln/lij_close_into_tests.rs` (new file, tests only — v397; v401 appends four tests) | 465 | 0 |
 | `src/ln/lij_fixed_close_fee_tests.rs` (new file, tests only — v399) | 254 | 0 |
 | `src/ln/lij_close_script_tests.rs` (new file, tests only — v395; v397 adds the mark's check) | 189 | 0 |
 | `src/ln/lij_move_tests.rs` (new file, tests only — v394) | 227 | 0 |
+| `src/ln/lij_offer_jit_tests.rs` (new file, tests only — v411) | 265 | 0 |
+| `src/ln/lij_offer_pay_tests.rs` (new file, tests only — v407) | 489 | 0 |
+| `src/ln/lij_offer_stock_tests.rs` (new file, tests only — v409) | 285 | 0 |
 | `src/ln/lij_own_send_tests.rs` (new file, tests only — v376) | 207 | 0 |
-| `src/ln/mod.rs` (v376, v394, v395, v397, v399, v402 and v403: registers the seven test files under `cfg(test)`) | 32 | 0 |
-| `src/ln/outbound_payment.rs` | 2 | 2 |
+| `src/ln/mod.rs` (v376, v394, v395, v397, v399, v402, v403, v407, v409, v411 and v412: registers the eleven test files under `cfg(test)`) | 46 | 0 |
+| `src/ln/outbound_payment.rs` (v412 adds two functions: 63 lines) | 65 | 2 |
 | `src/ln/peer_handler.rs` | 1 | 1 |
-| `src/offers/flow.rs` | 2 | 2 |
+| `src/offers/flow.rs` (v409 adds one function: 31 lines; v412 three functions and one field: 55) | 88 | 2 |
 | `src/offers/invoice.rs` | 1 | 1 |
-| `src/offers/invoice_request.rs` | 4 | 4 |
-| `src/offers/refund.rs` | 5 | 5 |
+| `src/offers/invoice_request.rs` (v412 adds one function: 17 lines) | 21 | 4 |
+| `src/offers/offer.rs` (v405) | 3 | 2 |
+| `src/offers/refund.rs` (v405 adds one hunk: 3 and 2) | 8 | 7 |
+| `src/offers/static_invoice.rs` (v412 adds one function: 25 lines; v413 one: 8) | 33 | 0 |
 | `src/onion_message/dns_resolution.rs` | 1 | 1 |
 | `src/routing/gossip.rs` | 10 | 10 |
 | `src/routing/router.rs` | 3 | 1 |
 | `src/util/sweep.rs` | 11 | 0 |
 | `src/util/time.rs` | 50 | 1 |
 | `Cargo.toml` | 4 | 0 |
-| **total, 25 files** | **2524** | **38** |
+| **total, 32 files** | **4299** | **42** |
 
-Two kinds of change. (a) **Behavioural** — five files: `chain/chaininterface.rs`, `chain/channelmonitor.rs`, `ln/channel.rs`, `ln/channelmanager.rs`, `util/sweep.rs`; plus one **read-only field** (engine v269, 2026-09-21): `ln/channel_state.rs` adds `ChannelDetails::lij_value_to_self_msat`, LDK's own `value_to_self_msat` carried out unchanged (TLV 49, odd, default 0), and `routing/router.rs` sets it to 0 in two test/bench constructors. Each is read-only or narrows LDK's behaviour toward not broadcasting; none touches signing, key derivation, routing or gossip. One of them, since engine v376, is about HTLC handling: `chain/channelmonitor.rs` (8) changes WHEN the wallet goes on-chain over an HTLC it sent itself (3 blocks past its expiry → 4,032) — it delays a broadcast and adds none; the two v376 files under `ln/` are tests and compile into no build of the engine. Since engine v403 a second is: `ln/channelmanager.rs` gains two functions about a payment in parts of which only a part has arrived — one reads the list of them, the other returns one such payment to its sender by the steps of the library's own third-tick rule. It returns HTLCs the library would itself return at its third timer tick; it adds no way to claim or to keep anything, and the library's own rule is untouched. (b) **Wall-clock substitutions** — `SystemTime` / `Instant` do not exist on `wasm32-unknown-unknown`, so every wall-clock call in the crate goes through `util/time.rs` (`lij_now`, `lij_since_epoch`, a browser-clock `Instant`), which reads `js_sys::Date` on wasm32 and the standard clock on every other target. Ten files carry only these substitutions; native builds are unchanged in behaviour. (The 0.0.123 edition had the same two kinds; 0.2.6 calls the clock in more places, which is why the file list grew.)
+Two kinds of change. (a) **Behavioural** — five files: `chain/chaininterface.rs`, `chain/channelmonitor.rs`, `ln/channel.rs`, `ln/channelmanager.rs`, `util/sweep.rs`; plus one **read-only field** (engine v269, 2026-09-21): `ln/channel_state.rs` adds `ChannelDetails::lij_value_to_self_msat`, LDK's own `value_to_self_msat` carried out unchanged (TLV 49, odd, default 0), and `routing/router.rs` sets it to 0 in two test/bench constructors. Each is read-only or narrows LDK's behaviour toward not broadcasting; none touches signing, key derivation, routing or gossip. One of them, since engine v376, is about HTLC handling: `chain/channelmonitor.rs` (8) changes WHEN the wallet goes on-chain over an HTLC it sent itself (3 blocks past its expiry → 4,032) — it delays a broadcast and adds none; the two v376 files under `ln/` are tests and compile into no build of the engine. Since engine v403 a second is: `ln/channelmanager.rs` gains two functions about a payment in parts of which only a part has arrived — one reads the list of them, the other returns one such payment to its sender by the steps of the library's own third-tick rule. It returns HTLCs the library would itself return at its third timer tick; it adds no way to claim or to keep anything, and the library's own rule is untouched. Since engines v409 and v412 the same file and five files under `blinded_path/` and `offers/` gain functions for BOLT 12 (the wallet's own offer, its static invoice, a payment sent on a static invoice): each is ADDED beside the library's own code and called by the engine alone. And since engine v412 ONE EXISTING ARM OF THE RECEIVING CODE in `ln/channelmanager.rs` is changed — the only place where a line of the library's payment handling behaves differently: an async payment whose invoice request the library's own check refuses is still taken when the offer it names carries one of the signing keys the wallet has told the library are its own. With no key told, the arm is the library's own. The last section has the whole of it. Eleven files under `ln/` are tests and compile into no build of the engine. (b) **Wall-clock substitutions** — `SystemTime` / `Instant` do not exist on `wasm32-unknown-unknown`, so every wall-clock call in the crate goes through `util/time.rs` (`lij_now`, `lij_since_epoch`, a browser-clock `Instant`), which reads `js_sys::Date` on wasm32 and the standard clock on every other target. Ten files carry only these substitutions; native builds are unchanged in behaviour. (The 0.0.123 edition had the same two kinds; 0.2.6 calls the clock in more places, which is why the file list grew.)
 
 Files NOT touched, for the avoidance of doubt (identical to upstream byte for byte): `ln/onion_utils.rs`, `chain/chainmonitor.rs`, `chain/onchaintx.rs`, `chain/package.rs`, `sign/mod.rs`, `ln/msgs.rs`, `ln/features.rs`, and every file not listed in the table above.
 
@@ -1082,9 +1089,28 @@ Wall-clock substitution only. No behavioural change.
  	}
 ```
 
+## `src/offers/offer.rs`
+
+Wall-clock substitution only (engine v405). `Offer::is_expired()` is asked when an invoice request is built for an offer (`invoice_request.rs`, "if the offer is expired"); upstream reads `SystemTime::UNIX_EPOCH.elapsed()`, which is `SystemTime::now()` underneath and traps on wasm32. It now reads the crate's own helper (the browser's clock on wasm32, std elsewhere). No behavioural change.
+
+```diff
+@@ -913,8 +913,9 @@
+ 
+ 	#[cfg(feature = "std")]
+ 	pub(super) fn is_expired(&self) -> bool {
+-		SystemTime::UNIX_EPOCH
+-			.elapsed()
++		// LiJ (engine v405): `SystemTime::UNIX_EPOCH.elapsed()` reads the std clock, which wasm32 does not have
++		// ("time not implemented on this platform" — it trapped the first time a wallet asked an offer for an invoice).
++		crate::util::time::lij_since_epoch()
+ 			.map(|duration_since_epoch| self.is_expired_no_std(duration_since_epoch))
+ 			.unwrap_or(false)
+ 	}
+```
+
 ## `src/offers/refund.rs`
 
-Wall-clock substitution only (one of the lines is inside a doc comment). No behavioural change.
+Wall-clock substitution only (one of the lines is inside a doc comment). No behavioural change. The last hunk is engine v405's: `Refund::is_expired()`, the same substitution as in `offer.rs`.
 
 ```diff
 @@ -47,7 +47,7 @@
@@ -1120,6 +1146,18 @@ Wall-clock substitution only (one of the lines is inside a doc comment). No beha
  
  		$self.respond_using_derived_keys_no_std(
  			payment_paths, payment_hash, created_at, expanded_key, entropy_source
+@@ -715,8 +715,9 @@
+ 
+ 	#[cfg(feature = "std")]
+ 	pub(super) fn is_expired(&self) -> bool {
+-		SystemTime::UNIX_EPOCH
+-			.elapsed()
++		// LiJ (engine v405): `SystemTime::UNIX_EPOCH.elapsed()` reads the std clock, which wasm32 does not have
++		// ("time not implemented on this platform" — it trapped the first time a wallet asked an offer for an invoice).
++		crate::util::time::lij_since_epoch()
+ 			.map(|duration_since_epoch| self.is_expired_no_std(duration_since_epoch))
+ 			.unwrap_or(false)
+ 	}
 ```
 
 ## `src/onion_message/dns_resolution.rs`
@@ -1661,3 +1699,470 @@ The tests (`src/ln/lij_parts_return_tests.rs`, 316 lines, compiled only under `c
 - `lij_parts_return_6_the_ticks_own_rule_is_untouched` — without the call, the third tick returns the part as before.
 
 RUN 2026-12-02 on a copy of this tree outside the repo: 36 of the wallet's own library tests pass (`--lib lij_`; 30 before) and the library's own 31 tests of payments in parts pass (`--lib mpp`). CI does not run the library copy's tests.
+
+## `src/ln/lij_offer_pay_tests.rs` and `src/ln/mod.rs` (engine v407 — tests only)
+
+No line of the library is changed. A new file of 489 lines, compiled only under `cfg(test)`, and the three lines that register it in `src/ln/mod.rs` (after `mod lij_claim_same_pass_tests;`):
+
+```diff
++#[cfg(test)]
++#[allow(unused_mut)]
++mod lij_offer_pay_tests;
+```
+
+**Why it is here** (BOLT 12 Step 1, `docs/design/bolt12/step1-r2.md`): the wallet pays an offer's invoice through its one send path as a plain payment to the first node of the chosen hidden route, and puts the hidden end on the route directly before the route is handed to the library (`lij-core/src/offers.rs`, `hide_ends`). These tests hold that route shape against the library's own real nodes: a payee that makes a real offer and a real invoice with a hidden route, forwarding nodes that check the fee and the block count, and a claim. The file carries its own copy of `hide_ends` (the library cannot see `lij-core`); the engine's function is held to the same figures by `lij-core`'s own tests.
+
+The tests:
+
+- `lij_offer_pay_the_hidden_route_starts_at_the_provider`
+- `lij_offer_pay_the_hidden_route_starts_one_node_beyond_the_provider`
+- `lij_offer_pay_an_answer_that_hands_more_than_needed_does_not_send_the_surplus` — a hidden forwarding node works out what it passes on from what it receives, so the surplus is taken off before sending.
+- `lij_offer_pay_two_shards_over_two_channels_to_the_provider` and `lij_offer_pay_two_shards_and_the_hidden_route_one_node_beyond` — both shapes settled; the fee checked to the millisat.
+- `lij_offer_pay_two_shards_and_a_block_arrives_at_the_payee_between_them`
+- `lij_offer_pay_a_route_that_hands_too_little_is_refused_before_anything_is_sent`
+- `lij_offer_pay_with_no_added_blocks_a_held_payment_is_given_back_at_the_payees_next_block` and `lij_offer_pay_with_the_wallets_added_blocks_a_held_payment_is_kept_and_claimed` — the reason for the 42 added blocks: a payee on this library keeps the SENDER's onion block number as the expiry (`onion_payment.rs`) and gives a held payment back within 39 blocks of it (`channelmanager.rs`, `HTLC_FAIL_BACK_BUFFER`).
+- `lij_offer_pay_a_shard_that_can_carry_nothing_is_left_out_and_the_payment_is_paid`
+
+RUN 2026-12-08 on a copy of this tree outside the repo (`--features unsafe_revoked_tx_signing --lib lij_offer_pay`): 10 of 10 pass. CI does not run the library copy's tests.
+
+## `src/blinded_path/message.rs`, `src/offers/flow.rs`, `src/ln/channelmanager.rs` (engine v409 — three functions added, no existing line changed) and `src/ln/lij_offer_stock_tests.rs`, `src/ln/mod.rs` (tests)
+
+No existing line of the library is changed. Three functions are ADDED, each `pub`, each beside the private code it uses:
+
+1. **`BlindedMessagePath::lij_ending_at(via, last_node_id, path_id, blinding_secret, secp_ctx)`** (`src/blinded_path/message.rs`, appended with its small writer `LijStandardHop`) — a route for an onion message that ENDS AT A NODE THAT IS NOT THIS ONE, with every hop encrypted in the standard form of the specification (each hop before the last: field 4, the next node; the last hop: field 6, a path id).
+2. **`OffersMessageFlow::lij_create_blinded_payment_paths(...)`** (`src/offers/flow.rs`, after the test twin) — calls the private `create_blinded_payment_paths` and hands back the routes with the block number after which they take no payment (the private function's own arithmetic for `max_cltv_expiry`, read a moment before it).
+3. **`ChannelManager::lij_payment_paths_for_hash(amount_msats, payment_secret, payment_context, relative_expiry_seconds)`** (`src/ln/channelmanager.rs`, after the test twin `test_create_blinded_payment_paths`) — calls (2) with this manager's router, entropy and usable channels.
+
+**Why they are here** (BOLT 12 Step 2a, `docs/design/bolt12/step2a-r2.md` finding A and `step2a-r3.md` section 5):
+
+- (1) A wallet's offer is answered by its provider's offers helper while the wallet is closed, so the offer's routes for the ask end AT THE PROVIDER'S NODE. The library's own `BlindedMessagePath::new` encrypts the last hop with the reader's receive key mixed in (`blinded_path/utils.rs` `encrypt_payload`) — a form only the library reads. The provider's node is LND, which decrypts every hop in the standard form and drops what it cannot decrypt (`onionmessage/hop.go` `DecryptBlindedHopData`). Shown live on both boxes 2026-12-08.
+- (2), (3) The wallet makes, AHEAD OF TIME, a hidden payment route `[provider → wallet]` for a payment hash of its own (its record from `create_inbound_payment_for_hash`), so that the helper can put it into an invoice later. The library makes such routes only inside its own invoice builders; the maker is private and its public twin exists only under `cfg(test)`.
+
+**What does not change:** how the library builds, reads or pays any route, offer or invoice of its own. Nothing calls the three functions but the engine (`lij-core/src/offers_recv.rs` `build_offer`, `node.rs` `offer_recv_prepare`) and, for (1), the helper's core (`offers-core`).
+
+**The tests** — `src/ln/lij_offer_stock_tests.rs` (compiled only under `cfg(test)`, registered in `src/ln/mod.rs` after `mod lij_offer_pay_tests;`), three, with the library's real nodes payer → provider → wallet, run by hand on the outside copy of the library (`cargo test --features unsafe_revoked_tx_signing --lib lij_offer_stock`: 3 passed):
+
+- one entry is asked, paid and claimed, and the wallet takes no part in the ask — the route comes from (3), carries the entry's number in the payment context's note field (`lij1:<n>`), and that context is checked equal on arrival; the last block is about the entry's life ahead;
+- two entries, two asks, two amounts, each paid on its own hash;
+- the route for the ask from (1) ends at another node in the standard form: each hop is read the way LND reads it, and the library's own last hop is shown NOT to read that way.
+
+**When the library is updated:** (1) needs `utils::construct_blinded_hops` and the fields 4 and 6 of the onion-message hop data; (2) needs the private `create_blinded_payment_paths` with its seven arguments and the constants `CLTV_FAR_FAR_AWAY`, `LATENCY_GRACE_PERIOD_BLOCKS`; (3) needs `self.flow`, `self.router`, `self.entropy_source`. If the library makes its own maker public, (2) and (3) go.
+
+## `src/ln/channelmanager.rs`, `src/ln/outbound_payment.rs`, `src/offers/flow.rs`, `src/offers/invoice_request.rs`, `src/offers/static_invoice.rs`, `src/blinded_path/message.rs` (engines v412 and v413 — BOLT 12 async payments: one arm of the receiving code changed, thirteen functions added) and `src/ln/lij_offer_jit_tests.rs` (v411), `src/ln/lij_async_tests.rs` (v412), `src/ln/mod.rs` (tests)
+
+Async payments (the wallet repository's `docs/lijox-async-payments-standard-r1.md`): a wallet signs a STATIC invoice for its offer ahead of time; a payer sends a payment on it with a secret the payer picks and its own invoice request inside; the payment waits at the payer's provider until the payee's wallet opens. The library has this built for a node that makes its offers with keys the library derives itself. A LiJ wallet's offer is signed by a key the wallet makes from its 12 words (so that the same offer comes back with the words alone), and a LiJ wallet pays over a route it builds itself. That is what these lines are for.
+
+**THE ONE CHANGED ARM** (`src/ln/channelmanager.rs`, the receiving code, the arm for a payment whose hidden route's own data say `AsyncBolt12Offer` — a route of a static invoice this node made). The library takes the payer's invoice request out of the payment and checks it with `verify_using_recipient_data`, which recomputes the offer's signing key from the library's own key material. For a LiJ wallet's offer that check refuses. The arm now goes on: when the check refuses, the request is still taken if the offer it names carries one of the signing public keys the wallet told the library at its start (`lij_set_own_offer_keys`). With no key told, the arm behaves as the library's own. The amount check that follows is the library's, unchanged. What it lets through: a payment on a static invoice THIS WALLET signed, for an offer of this wallet. It lets through no payment for another node's offer, and no payment that is not on a route of this node's own static invoice.
+
+**The thirteen functions ADDED** (eight things; five of them in two layers), each beside the code it uses; no other existing line is changed:
+
+1. `ChannelManager::lij_set_own_offer_keys(keys)` and `OffersMessageFlow::lij_set_own_offer_keys(keys)` with the field that holds them (`flow.rs`) — the wallet's own offer signing keys, told at each start. Empty: the library's own check alone decides.
+2. `OffersMessageFlow::lij_verify_own_offer_request(...)` (`flow.rs`) and `InvoiceRequest::lij_verify_as_own(own_keys)` (`invoice_request.rs`) — the request as a verified one when the offer it names carries one of those keys. Nothing is signed with the result.
+3. `OffersMessageFlow::lij_async_payment_paths(...)` (`flow.rs`) and `ChannelManager::lij_async_payment_paths(...)` — the hidden payment routes of a static invoice of this node, made by the library's private makers.
+4. `StaticInvoiceBuilder::lij_for_offer_with_keys(offer, payment_paths, message_paths, created_at, keys)` (`static_invoice.rs`) — a static invoice for an offer whose signing key pair the caller holds, with the checks of the library's own `for_offer_using_derived_keys` beside it.
+5. `BlindedMessagePath::lij_path_key_at_last(via, blinding_secret, secp_ctx)` (`blinded_path/message.rs`) — the path key a message arrives with at the last node of a route made by `lij_ending_at` (v409). The wallet hands it to its provider, which knows the wallet by it when "a payment is waiting" arrives.
+6. `ChannelManager::lij_invoice_request_of(payment_id)` and `OutboundPayments::lij_invoice_request_of(payment_id)` (`outbound_payment.rs`) — the invoice request the library made for an ask, while the ask still waits. Read only.
+7. `ChannelManager::lij_send_async_with_route(...)` and `OutboundPayments::lij_send_async_payment(...)` — the twin of `send_payment_with_route` for a payment on a static invoice: over the route the caller built, with the secret the caller picked (the payment hash is its SHA-256) and the payer's invoice request inside the payment. One try. `send_payment_with_route` is not changed, and every other payment of the wallet goes through it as before.
+8. (engine v413) `StaticInvoice::lij_is_from_same_offer(invreq)` (`static_invoice.rs`) — the library's own private test, opened to a caller outside the library: is this static invoice for the same offer as the payer's request, byte for byte? The wallet asks it before it keeps a static invoice.
+
+**The tests** (compiled only under `cfg(test)`; registered in `src/ln/mod.rs`): `src/ln/lij_async_tests.rs` (v412; five tests with the library's real nodes and channels: a static invoice signed with the wallet's own key reads back as a payer reads it; a payment on it is refused until the library is told the wallet's own key, then taken with the payer's secret; a request for an offer with another key, and a payment of too little, are refused; a payment held 400 blocks at the provider with 432 blocks added by the payer is taken; the path key at the last node is the one that node is handed); `src/ln/lij_offer_jit_tests.rs` (v411; the provider's own plain payment on an entry's hash, and how many blocks a payment may be held before it reaches the wallet — no line of the library is changed for it).
+
+**When the library is updated:** the changed arm needs the `AsyncBolt12Offer` arm of the receiving code and `verify_using_recipient_data`'s result; (3) needs the private makers of a static invoice's payment routes; (7) needs `find_initial_route`, `pay_route_internal` and `set_max_path_length`. If the library lets a caller name an offer's signing key, the changed arm and (1), (2), (4) go.
+
+### `src/ln/channelmanager.rs`
+
+```diff
+@@ -7999,7 +7999,17 @@ where
+ 									},
+ 								};
+ 
++								// LiJ (BOLT 12 Step 3, WAY 2 — DP 2026-12-09 17:49; docs/design/bolt12/step3-r3.md, 2).
++								// THE ONE PLACE OF THE LIBRARY'S RECEIVING CODE THAT IS CHANGED. This block is entered
++								// only by a payment that came over a hidden route whose own data say "async" — a
++								// route of a static invoice this node made. The library's check recomputes the
++								// offer's signing key from its own key material; a LiJ wallet's multiple use invoice
++								// is signed by a key the wallet makes from its 12 words, so that check refuses it.
++								// When it does, the request is still taken if the offer it names carries one of this
++								// wallet's own signing keys (`lij_set_own_offer_keys`; none set: nothing changes).
++								// The amount check below is the library's, unchanged.
+ 								let verify_opt = invoice_request_opt.and_then(|invreq| {
++									let lij_invreq = invreq.clone();
+ 									invreq
+ 										.verify_using_recipient_data(
+ 											offer_nonce,
+@@ -8007,6 +8017,7 @@ where
+ 											&self.secp_ctx,
+ 										)
+ 										.ok()
++										.or_else(|| self.flow.lij_verify_own_offer_request(lij_invreq))
+ 								});
+ 								let verified_invreq = match verify_opt {
+ 									Some(verified_invreq) => {
+@@ -13544,6 +13555,73 @@ where
+ 		)
+ 	}
+ 
++	/// LiJ (BOLT 12 Step 3, way 2 — docs/design/bolt12/step3-r3.md, 2): tells the library the signing public keys
++	/// of this wallet's own multiple use invoices. See the `AsyncBolt12Offer` arm of the receiving code. ADDED.
++	pub fn lij_set_own_offer_keys(&self, keys: Vec<PublicKey>) {
++		self.flow.lij_set_own_offer_keys(keys)
++	}
++
++	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 2): the hidden payment routes of a static invoice of this node — see
++	/// `OffersMessageFlow::lij_async_payment_paths`. ADDED beside `lij_payment_paths_for_hash`.
++	pub fn lij_async_payment_paths(
++		&self, offer_nonce: Nonce, relative_expiry_seconds: u32,
++	) -> Result<Vec<crate::blinded_path::payment::BlindedPaymentPath>, ()> {
++		let entropy = &*self.entropy_source;
++
++		self.flow.lij_async_payment_paths(
++			&self.router,
++			entropy,
++			self.list_usable_channels(),
++			offer_nonce,
++			relative_expiry_seconds,
++		)
++	}
++
++	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 3): the invoice request the library made for the ask `payment_id`, while
++	/// that ask still waits for its invoice. Read only. ADDED.
++	pub fn lij_invoice_request_of(&self, payment_id: PaymentId) -> Option<InvoiceRequest> {
++		self.pending_outbound_payments.lij_invoice_request_of(payment_id)
++	}
++
++	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 3): the twin of [`Self::send_payment_with_route`] for a payment on a
++	/// STATIC invoice: over the route the caller built, with the secret the caller picked (the payment hash is its
++	/// SHA-256) and the payer's invoice request inside the payment. One try. ADDED; `send_payment_with_route` is
++	/// not changed.
++	#[rustfmt::skip]
++	pub fn lij_send_async_with_route(
++		&self, mut route: Route, keysend_preimage: PaymentPreimage, invoice_request: &InvoiceRequest,
++		payment_id: PaymentId,
++	) -> Result<PaymentHash, RetryableSendFailure> {
++		let payment_hash = PaymentHash(Sha256::hash(&keysend_preimage.0).to_byte_array());
++		let best_block_height = self.best_block.read().unwrap().height;
++		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
++		let mut route_params = route.route_params.clone().unwrap_or_else(|| {
++			let (payee_node_id, cltv_delta) = route.paths.first()
++				.and_then(|path| path.hops.last().map(|hop| (hop.pubkey, hop.cltv_expiry_delta as u32)))
++				.unwrap_or_else(|| (PublicKey::from_slice(&[2; 33]).unwrap(), MIN_FINAL_CLTV_EXPIRY_DELTA as u32));
++			let dummy_payment_params = PaymentParameters::from_node_id(payee_node_id, cltv_delta);
++			RouteParameters::from_payment_params_and_value(dummy_payment_params, route.get_total_amount())
++		});
++		// Before it asks its router, the library lowers the longest route it allows by what this payment carries
++		// (the secret and the request) — `find_initial_route`, `set_max_path_length`. The fixed route has to state
++		// the same figure, so it is worked out here first, the same way. A payment too large for the onion is
++		// refused here, before anything is kept.
++		let recipient_onion = RecipientOnionFields::spontaneous_empty();
++		onion_utils::set_max_path_length(
++			&mut route_params, &recipient_onion, Some(keysend_preimage), Some(invoice_request), best_block_height
++		).map_err(|()| RetryableSendFailure::OnionPacketSizeExceeded)?;
++		route.route_params = Some(route_params.clone());
++		let router = FixedRouter::new(route);
++		let logger = WithContext::from(&self.logger, None, None, Some(payment_hash));
++		self.pending_outbound_payments
++			.lij_send_async_payment(payment_id, payment_hash, recipient_onion,
++				keysend_preimage, invoice_request, Retry::Attempts(0),
++				route_params, &&router, self.list_usable_channels(), || self.compute_inflight_htlcs(),
++				&self.entropy_source, &self.node_signer, best_block_height,
++				&self.pending_events, |args| self.send_payment_along_path(args), &logger)
++			.map(|()| payment_hash)
++	}
++
+ 	/// Gets a fake short channel id for use in receiving [phantom node payments]. These fake scids
+ 	/// are used when constructing the phantom invoice's route hints.
+ 	///
+```
+
+### `src/ln/outbound_payment.rs`
+
+```diff
+@@ -1536,6 +1536,69 @@ impl OutboundPayments {
+ 		Ok(())
+ 	}
+ 
++	/// LiJ (BOLT 12 Step 3 — docs/design/bolt12/step3-r3.md, 3): the twin of
++	/// `send_payment_for_non_bolt12_invoice` for a payment on a STATIC invoice sent over a route the caller built.
++	/// The payment carries the secret its payer picked and the payer's invoice request, which the receiving library
++	/// needs (channelmanager.rs, the `AsyncBolt12Offer` arm). ADDED beside the function it copies; the only
++	/// differences are the two `Some(..)` handed to `find_initial_route` and `pay_route_internal`. No existing line
++	/// is changed.
++	#[rustfmt::skip]
++	pub(super) fn lij_send_async_payment<R: Deref, NS: Deref, ES: Deref, IH, SP, L: Deref>(
++		&self, payment_id: PaymentId, payment_hash: PaymentHash, recipient_onion: RecipientOnionFields,
++		keysend_preimage: PaymentPreimage, invoice_request: &InvoiceRequest, retry_strategy: Retry,
++		mut route_params: RouteParameters, router: &R, first_hops: Vec<ChannelDetails>, inflight_htlcs: IH,
++		entropy_source: &ES, node_signer: &NS, best_block_height: u32,
++		pending_events: &Mutex<VecDeque<(events::Event, Option<EventCompletionAction>)>>, send_payment_along_path: SP,
++		logger: &WithContext<L>,
++	) -> Result<(), RetryableSendFailure>
++	where
++		R::Target: Router,
++		ES::Target: EntropySource,
++		NS::Target: NodeSigner,
++		L::Target: Logger,
++		IH: Fn() -> InFlightHtlcs,
++		SP: Fn(SendAlongPathArgs) -> Result<(), APIError>,
++	{
++		let route = self.find_initial_route(
++			payment_id, payment_hash, &recipient_onion, Some(keysend_preimage), Some(invoice_request),
++			&mut route_params, router, &first_hops, &inflight_htlcs, node_signer, best_block_height, logger,
++		)?;
++
++		let onion_session_privs = self.add_new_pending_payment(payment_hash,
++			recipient_onion.clone(), payment_id, Some(keysend_preimage), &route, Some(retry_strategy),
++			Some(route_params.payment_params.clone()), entropy_source, best_block_height, None)
++			.map_err(|_| {
++				log_error!(logger, "Payment with id {} is already pending. New payment had payment hash {}",
++					payment_id, payment_hash);
++				RetryableSendFailure::DuplicatePayment
++			})?;
++
++		let res = self.pay_route_internal(&route, payment_hash, &recipient_onion,
++			Some(keysend_preimage), Some(invoice_request), None, payment_id, None, &onion_session_privs, false,
++			node_signer, best_block_height, &send_payment_along_path);
++		log_info!(logger, "Sending the payment on a static invoice with id {} and hash {} returned {:?}",
++			payment_id, payment_hash, res);
++		if let Err(e) = res {
++			self.handle_pay_route_err(
++				e, payment_id, payment_hash, route, route_params, onion_session_privs, router, first_hops,
++				&inflight_htlcs, entropy_source, node_signer, best_block_height, pending_events,
++				&send_payment_along_path, logger,
++			);
++		}
++		Ok(())
++	}
++
++	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 3): the invoice request the library made for the ask `payment_id`, while
++	/// that ask still waits for its invoice. Read only. ADDED.
++	pub(super) fn lij_invoice_request_of(&self, payment_id: PaymentId) -> Option<InvoiceRequest> {
++		match self.pending_outbound_payments.lock().unwrap().get(&payment_id) {
++			Some(PendingOutboundPayment::AwaitingInvoice {
++				retryable_invoice_request: Some(request), ..
++			}) => Some(request.invoice_request.clone()),
++			_ => None,
++		}
++	}
++
+ 	#[rustfmt::skip]
+ 	fn find_route_and_send_payment<R: Deref, NS: Deref, ES: Deref, IH, SP, L: Deref>(
+ 		&self, payment_hash: PaymentHash, payment_id: PaymentId, route_params: RouteParameters,
+```
+
+### `src/offers/flow.rs`
+
+```diff
+@@ -101,6 +101,10 @@ where
+ 	pending_async_payments_messages: Mutex<Vec<(AsyncPaymentsMessage, MessageSendInstructions)>>,
+ 	async_receive_offer_cache: Mutex<AsyncReceiveOfferCache>,
+ 
++	/// LiJ (BOLT 12 Step 3, way 2): the signing public keys of this wallet's own multiple use invoices, told by
++	/// the wallet at each start ([`Self::lij_set_own_offer_keys`]). Empty: the library's own check alone decides.
++	lij_own_offer_keys: Mutex<Vec<PublicKey>>,
++
+ 	#[cfg(feature = "dnssec")]
+ 	pub(crate) hrn_resolver: OMNameResolver,
+ 	#[cfg(feature = "dnssec")]
+@@ -143,6 +147,7 @@ where
+ 			pending_dns_onion_messages: Mutex::new(Vec::new()),
+ 
+ 			async_receive_offer_cache: Mutex::new(AsyncReceiveOfferCache::new()),
++			lij_own_offer_keys: Mutex::new(Vec::new()),
+ 
+ 			logger,
+ 		}
+@@ -413,6 +418,56 @@ where
+ 		)?;
+ 		Ok((paths, last_block))
+ 	}
++
++	/// LiJ (BOLT 12 Step 3, way 2 — docs/design/bolt12/step3-r3.md, 2): the signing public keys of this wallet's
++	/// own multiple use invoices. ADDED.
++	pub fn lij_set_own_offer_keys(&self, keys: Vec<PublicKey>) {
++		*self.lij_own_offer_keys.lock().unwrap() = keys;
++	}
++
++	/// LiJ (way 2): a payer's request, taken out of an async payment, as a verified one when it names an offer
++	/// with one of this wallet's own signing keys. `None` when no key is set or none matches. ADDED.
++	pub(crate) fn lij_verify_own_offer_request(
++		&self, invoice_request: InvoiceRequest,
++	) -> Option<VerifiedInvoiceRequest> {
++		let keys = self.lij_own_offer_keys.lock().unwrap().clone();
++		if keys.is_empty() {
++			return None;
++		}
++		invoice_request.lij_verify_as_own(&keys).ok()
++	}
++
++	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 2): the hidden payment routes of a STATIC invoice of this node — the
++	/// payment address value that fits any payment hash (`create_for_spontaneous_payment`, as
++	/// [`Self::create_static_invoice_builder`] makes it) and the routes whose own data say "async". ADDED beside
++	/// the private makers, which it calls; no existing line is changed.
++	pub fn lij_async_payment_paths<ES: Deref, R: Deref>(
++		&self, router: &R, entropy_source: ES, usable_channels: Vec<ChannelDetails>,
++		offer_nonce: Nonce, relative_expiry_seconds: u32,
++	) -> Result<Vec<BlindedPaymentPath>, ()>
++	where
++		ES::Target: EntropySource,
++		R::Target: Router,
++	{
++		let payment_secret = inbound_payment::create_for_spontaneous_payment(
++			&self.inbound_payment_key,
++			None,
++			relative_expiry_seconds,
++			self.duration_since_epoch().as_secs(),
++			None,
++		)?;
++		let payment_context =
++			PaymentContext::AsyncBolt12Offer(AsyncBolt12OfferContext { offer_nonce });
++		self.create_blinded_payment_paths(
++			router,
++			entropy_source,
++			usable_channels,
++			None,
++			payment_secret,
++			payment_context,
++			relative_expiry_seconds,
++		)
++	}
+ }
+ 
+ fn enqueue_onion_message_with_reply_paths<T: OnionMessageContents + Clone>(
+```
+
+### `src/offers/invoice_request.rs`
+
+```diff
+@@ -624,6 +624,23 @@ pub struct VerifiedInvoiceRequest {
+ 	pub keys: Option<Keypair>,
+ }
+ 
++impl InvoiceRequest {
++	/// LiJ (BOLT 12 Step 3, way 2 — DP 2026-12-09 17:49 "Way 2 sounds good"; docs/design/bolt12/step3-r3.md, 2):
++	/// this request as a VERIFIED one when the offer it names carries one of `own_keys` as its signing public key.
++	/// A LiJ wallet's multiple use invoice is signed by a key the wallet makes from its 12 words, not by one the
++	/// library can recompute, so `verify_using_recipient_data` refuses a request for it. ADDED; no existing line is
++	/// changed. `keys` is `None`: nothing is signed with the result — it names the offer and the request's fields.
++	pub(crate) fn lij_verify_as_own(self, own_keys: &[PublicKey]) -> Result<VerifiedInvoiceRequest, ()> {
++		match self.contents.inner.offer.issuer_signing_pubkey() {
++			Some(key) if own_keys.contains(&key) => {
++				let offer_id = OfferId::from_valid_bolt12_tlv_stream(&self.bytes);
++				Ok(VerifiedInvoiceRequest { offer_id, inner: self, keys: None })
++			},
++			_ => Err(()),
++		}
++	}
++}
++
+ /// The contents of an [`InvoiceRequest`], which may be shared with an [`Bolt12Invoice`].
+ ///
+ /// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice
+```
+
+### `src/offers/static_invoice.rs`
+
+```diff
+@@ -153,6 +153,31 @@ impl<'a> StaticInvoiceBuilder<'a> {
+ 		Ok(Self { offer_bytes: &offer.bytes, invoice, keys })
+ 	}
+ 
++	/// LiJ (BOLT 12 Step 3, way 2 — docs/design/bolt12/step3-r3.md, 2): a static invoice for an offer whose signing
++	/// key pair the caller holds itself. [`Self::for_offer_using_derived_keys`] recomputes the key pair from the
++	/// library's own key material and refuses an offer made with any other key; a LiJ wallet's multiple use invoice
++	/// is such an offer. ADDED beside it, with its checks; no existing line is changed.
++	pub fn lij_for_offer_with_keys(
++		offer: &'a Offer, payment_paths: Vec<BlindedPaymentPath>,
++		message_paths: Vec<BlindedMessagePath>, created_at: Duration, keys: Keypair,
++	) -> Result<Self, Bolt12SemanticError> {
++		if offer.chains().len() > 1 {
++			return Err(Bolt12SemanticError::UnexpectedChain);
++		}
++		if payment_paths.is_empty() || message_paths.is_empty() || offer.paths().is_empty() {
++			return Err(Bolt12SemanticError::MissingPaths);
++		}
++		let issuer_signing_pubkey =
++			offer.issuer_signing_pubkey().ok_or(Bolt12SemanticError::MissingIssuerSigningPubkey)?;
++		let signing_pubkey = keys.public_key();
++		if signing_pubkey != issuer_signing_pubkey {
++			return Err(Bolt12SemanticError::InvalidSigningPubkey);
++		}
++		let invoice =
++			InvoiceContents::new(offer, payment_paths, message_paths, created_at, signing_pubkey);
++		Ok(Self { offer_bytes: &offer.bytes, invoice, keys })
++	}
++
+ 	/// Builds an [`UnsignedStaticInvoice`] after checking for valid semantics, returning it along with
+ 	/// the [`Keypair`] needed to sign it.
+ 	pub fn build(self) -> Result<(UnsignedStaticInvoice, Keypair), Bolt12SemanticError> {
+@@ -424,6 +449,14 @@ impl StaticInvoice {
+ 			Offer::tlv_stream_iter(invreq.bytes()).map(|tlv_record| tlv_record.record_bytes);
+ 		invoice_offer_tlv_stream.eq(invreq_offer_tlv_stream)
+ 	}
++
++	/// LiJ (BOLT 12 Step 3, the paying side — step3-r3.md, 3): the library's own test above, for a caller outside
++	/// the library: is this static invoice for the same offer as the payer's request — the offer's own records, byte
++	/// for byte? The wallet makes it before it keeps a static invoice for Review. ADDED; the test itself is the
++	/// library's, unchanged.
++	pub fn lij_is_from_same_offer(&self, invreq: &InvoiceRequest) -> bool {
++		self.is_from_same_offer(invreq)
++	}
+ }
+ 
+ impl InvoiceContents {
+```
+
+### `src/blinded_path/message.rs`
+
+```diff
+@@ -956,4 +956,30 @@ impl BlindedMessagePath {
+ 			blinded_hops,
+ 		})
+ 	}
++
++	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 2): THE PATH KEY A MESSAGE ARRIVES WITH AT THE LAST NODE of a route made
++	/// by `lij_ending_at(via, last_node_id, .., blinding_secret, ..)`. It is what the last node's software is handed
++	/// with the message, and so what a wallet hands its provider's helper to know the wallet by. With no `via` it
++	/// is the route's first path key. Each node in `via` moves the key on by the rule of the onion message
++	/// format: the next secret is the secret times SHA-256(the path key, the secret shared with that node).
++	pub fn lij_path_key_at_last<T: secp256k1::Signing + secp256k1::Verification>(
++		via: &[PublicKey], blinding_secret: &SecretKey, secp_ctx: &Secp256k1<T>,
++	) -> Result<PublicKey, ()> {
++		use bitcoin::hashes::sha256::Hash as Sha256;
++		use bitcoin::hashes::{Hash, HashEngine};
++		use bitcoin::secp256k1::ecdh::SharedSecret;
++		use bitcoin::secp256k1::Scalar;
++
++		let mut secret = *blinding_secret;
++		for node_id in via {
++			let path_key = PublicKey::from_secret_key(secp_ctx, &secret);
++			let shared = SharedSecret::new(node_id, &secret);
++			let mut sha = Sha256::engine();
++			sha.input(&path_key.serialize()[..]);
++			sha.input(shared.as_ref());
++			let factor = Sha256::from_engine(sha).to_byte_array();
++			secret = secret.mul_tweak(&Scalar::from_be_bytes(factor).map_err(|_| ())?).map_err(|_| ())?;
++		}
++		Ok(PublicKey::from_secret_key(secp_ctx, &secret))
++	}
+ }
+```
+
+### `src/ln/mod.rs`
+
+```diff
+@@ -122,6 +122,14 @@ mod lij_offer_pay_tests;
+ #[cfg(test)]
+ #[allow(unused_mut)]
+ mod lij_offer_stock_tests;
++// LiJ (BOLT 12 Step 2b, S76): the provider's own plain payment on an entry's hash, and how many blocks a payment may
++// be held before it reaches the wallet. Tests only.
++#[cfg(test)]
++#[allow(unused_mut)]
++mod lij_offer_jit_tests;
++#[cfg(test)]
++#[allow(unused_mut)]
++mod lij_async_tests;
+ // LiJ (engine v403, S74): an incomplete payment in parts — listed, and returned for one hash by the wallet's own clock
+ // (`lij_incomplete_mpp`, `lij_fail_incomplete_mpp` in channelmanager.rs). The tests of those two additions.
+ #[cfg(test)]
+```

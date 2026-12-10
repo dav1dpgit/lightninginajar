@@ -45,6 +45,8 @@ pub struct RootKey {
     master_xprv: ExtendedPrivKey,
     pub master_xpub: ExtendedPubKey,
     pub network: Network,
+    /// v404: has this wallet moved to its backup key (see backup_is_moved). Shared by every clone.
+    backup_moved: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RootKey {
@@ -75,14 +77,15 @@ impl RootKey {
             master_xprv,
             master_xpub,
             network,
+            backup_moved: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
-    /// Derive the LiJ identity key at m/525h.
-    /// This pubkey is used to key the user's encrypted backup blob in
-    /// Cloudflare KV (Phase 5 backup wire-up). It is NOT the wallet's
-    /// Lightning node identity — that comes from KeysManager via HKDF
-    /// and is reachable as `LijNode::node_pubkey()`.
+    /// Derive the key at m/525h. ITS PRIVATE HALF IS THE SEED THE LIGHTNING LIBRARY IS GIVEN (node.rs, lij-wasm:
+    /// `KeysManager::new(&seed, …)`), so every Lightning key of the wallet comes from it. It is not the node id
+    /// (the library makes that from the seed). Until v403 its public half also named and signed for the wallet's
+    /// cloud copy; from v404 that is the backup key's work (backup_key) and this key signs for the copy only until
+    /// the wallet has moved.
     ///
     /// Was previously m/535h (Mutiny-compatible). Migrated to m/525h —
     /// LiJ's own purpose-level namespace — when Mutiny was deemed
@@ -219,6 +222,41 @@ impl RootKey {
         out
     }
 
+    /// v409 (S76 Wed 2026-12-09, BOLT 12 Step 2a — docs/design/bolt12/step2a-r3.md 5.2, 5.4): THE PAYMENT SECRET OF ONE
+    /// ENTRY of the stock this wallet hands its provider's offers helper — a payment hash with a ready-made hidden
+    /// payment route, on which the helper issues an invoice while the wallet is closed. Derived like the LNURLp pool's
+    /// (HKDF-SHA256 over the master secret, the entry's number as info) under its OWN salt. Never stored and never
+    /// sent: the helper holds the hash only. The entry's number travels in the route's own data and comes back with
+    /// the payment (offers_recv.rs `entry_tag`), so a wallet restored from its words takes the payment with nothing
+    /// else kept. A number is never used twice (offers_recv.rs `next_index`).
+    pub fn offer_preimage(&self, index: u64) -> [u8; 32] {
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+        let hk = Hkdf::<Sha256>::new(Some(b"LiJ-Offer-preimage-v1"), &self.master_xprv.private_key.secret_bytes());
+        let mut out = [0u8; 32];
+        hk.expand(&index.to_be_bytes(), &mut out).expect("32 bytes is well within HKDF-SHA256's output limit");
+        out
+    }
+    /// v409: a private key derived for this wallet's offer — `what` 0 is THE OFFER'S SIGNING KEY (it signs the
+    /// invoices issued for the offer and nothing else; it is no node's key, and it is handed to the provider's offers
+    /// helper — step2a-r1.md section 4 on what that trusts the provider with), `what` 1 + r is the secret the r-th
+    /// route for the ask is built from (so the same inputs give the same offer text). `number` is the offer's number
+    /// (0 for a wallet's first). HKDF-SHA256 under its own salt; the info is number ‖ what ‖ a try counter, the
+    /// counter raised only if 32 bytes were ever not a valid key.
+    pub fn offer_key(&self, number: u32, what: u32) -> bitcoin::secp256k1::SecretKey {
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+        let hk = Hkdf::<Sha256>::new(Some(b"LiJ-Offer-key-v1"), &self.master_xprv.private_key.secret_bytes());
+        let mut tries = 0u32;
+        loop {
+            let mut info = Vec::with_capacity(12);
+            info.extend_from_slice(&number.to_be_bytes()); info.extend_from_slice(&what.to_be_bytes()); info.extend_from_slice(&tries.to_be_bytes());
+            let mut out = [0u8; 32];
+            hk.expand(&info, &mut out).expect("32 bytes is well within HKDF-SHA256's output limit");
+            if let Ok(k) = bitcoin::secp256k1::SecretKey::from_slice(&out) { return k; }
+            tries += 1;
+        }
+    }
     /// v361 (S66 Mon 2026-11-02, DP 23:12 "Go on Phase 1" — Lightning pays on-chain, design v0.6 §10): THE PAYMENT SECRET
     /// of an on-chain pay — the 32 bytes whose SHA-256 is H, the hash payment B is locked to and the hand-over address is
     /// built from. DERIVED like the LNURLp and push preimages (HKDF-SHA256 over the master secret, the index as info)
@@ -396,13 +434,9 @@ impl RootKey {
             .map_err(|e| LijError::Key(format!("Key derivation failed: {e}")))
     }
 
-    /// Return the portable BIP32-derived pubkey at m/525h, hex-encoded.
-    ///
-    /// This is the LiJ identity key — used to key the user's encrypted
-    /// backup blob in Cloudflare KV. Recoverable from seed alone via any
-    /// BIP32-aware tool. NOT the wallet's Lightning node identity (that
-    /// comes from KeysManager via HKDF and is reachable as
-    /// `LijNode::node_pubkey()`).
+    /// The public key at m/525h, hex: THE OLD BACKUP KEY (to v403 the name of the cloud copy and the signer of every
+    /// backup request). It is the public half of the Lightning library's seed. From v404 it is sent only by a wallet
+    /// that has a copy under it and has not yet moved (backup_pubkey_hex_in_use); the backup key is backup_key().
     pub fn portable_pubkey_hex(&self) -> LijResult<String> {
         let secp = Secp256k1::new();
         let node_xprv = self.lightning_node_key()?;
@@ -422,15 +456,122 @@ impl RootKey {
         let sig = secp.sign_ecdsa(&msg, &privkey);
         Ok(hex::encode(sig.serialize_compact()))
     }
+
+    // ── v404 (S76 Mon 2026-12-07, DP 12:45 "Go on repairs as recommended (1, 3, 4 and 8)", 12:57 "doing it all with one
+    // engine release", 13:50 "Go on F" — docs/design/public-keys/public-keys-repair-r1.md, -r2.md, -r3.md; the public key
+    // review, finding 1): THE BACKUP KEY. Until v403 the key that named and signed for a wallet's cloud copy was the key
+    // at m/525h — the very key whose private half is the seed the Lightning library builds every Lightning key from, so
+    // its public half went out with every backup request. The backup key is now a key of its own: HKDF-SHA256 over the
+    // master secret under its OWN salt (the tower key's form, a counter as info). It signs backup requests and is the
+    // parent of nothing; a copy's NAME is sha256 of its public key. The m/525h key stays the Lightning library's seed
+    // (that cannot change without new channels) and signs for the copy only until this wallet has moved.
+
+    /// v404: the backup key's private half. Never stored: a wallet restored from its 12 words finds it again.
+    pub fn backup_key(&self) -> bitcoin::secp256k1::SecretKey {
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+        let hk = Hkdf::<Sha256>::new(Some(b"LiJ-Backup-key-v1"), &self.master_xprv.private_key.secret_bytes());
+        let mut n: u32 = 0;
+        loop {
+            let mut out = [0u8; 32];
+            hk.expand(&n.to_be_bytes(), &mut out).expect("32 bytes is well within HKDF-SHA256's output limit");
+            if let Ok(k) = bitcoin::secp256k1::SecretKey::from_slice(&out) {
+                return k;
+            }
+            n += 1;
+        }
+    }
+
+    /// v404: the backup key's public half, hex (33 bytes). It goes to the store inside a request's body — a signature
+    /// cannot be checked without it — and nowhere else: not into an address, a copy's label or a saved file.
+    pub fn backup_pubkey_hex(&self) -> String {
+        let secp = Secp256k1::new();
+        hex::encode(self.backup_key().public_key(&secp).serialize())
+    }
+
+    /// v404: the name of this wallet's cloud copy: sha256 of the backup public key, hex.
+    pub fn backup_name(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let secp = Secp256k1::new();
+        hex::encode(Sha256::digest(self.backup_key().public_key(&secp).serialize()))
+    }
+
+    /// v404: sha256 of the OLD backup public key (the m/525h key), hex — what a wallet asks the store by before it
+    /// would use that key, so a wallet whose old key never named a copy never sends it.
+    pub fn backup_name_old(&self) -> LijResult<String> {
+        use sha2::{Digest, Sha256};
+        let secp = Secp256k1::new();
+        Ok(hex::encode(Sha256::digest(self.lightning_node_key()?.private_key.public_key(&secp).serialize())))
+    }
+
+    /// v404: sign a 32-byte digest with the backup key (compact ECDSA, as portable_sign_digest).
+    pub fn backup_sign_digest(&self, digest: &[u8; 32]) -> LijResult<String> {
+        let secp = Secp256k1::new();
+        let msg = bitcoin::secp256k1::Message::from_slice(digest)
+            .map_err(|e| LijError::Key(format!("digest -> message: {e}")))?;
+        Ok(hex::encode(secp.sign_ecdsa(&msg, &self.backup_key()).serialize_compact()))
+    }
+
+    /// v404: has this wallet moved to its backup key? (the mark in the wallet's own storage, read at the start and set
+    /// by the move — crate::storage::backup_settle_identity). Every copy of this RootKey shares the answer.
+    pub fn backup_is_moved(&self) -> bool {
+        self.backup_moved.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set_backup_moved(&self) {
+        self.backup_moved.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// v404: the public key that signs this wallet's backup requests NOW: the backup key once moved, the m/525h key before.
+    pub fn backup_pubkey_hex_in_use(&self) -> LijResult<String> {
+        if self.backup_is_moved() { Ok(self.backup_pubkey_hex()) } else { self.portable_pubkey_hex() }
+    }
+
+    /// v404: the label a copy carries (the `pubkey_hex` field of a StateBlob, in the cloud and in a saved file): the
+    /// copy's name once moved; before the move the m/525h public key, as every engine to v403 wrote it.
+    pub fn backup_label(&self) -> LijResult<String> {
+        if self.backup_is_moved() { Ok(self.backup_name()) } else { self.portable_pubkey_hex() }
+    }
+
+    /// v404 (the public key review, finding 8 — docs/design/black-start/kit-write-word-r1.md): THE WRITE WORD a
+    /// Black start kit carries to ONE holder: HKDF-SHA256 over the master secret under its OWN salt, info = that
+    /// holder's node public key. A holder keeps a hash of the first word it is given and from then on takes a kit only
+    /// with that word beside the identity's signature. Made by a hash from the 12 words, different at every holder,
+    /// never stored: a restored wallet makes the same words again.
+    pub fn kit_write_word(&self, holder_pubkey: &[u8]) -> [u8; 32] {
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+        let hk = Hkdf::<Sha256>::new(Some(b"LiJ-Kit-write-v1"), &self.master_xprv.private_key.secret_bytes());
+        let mut out = [0u8; 32];
+        hk.expand(holder_pubkey, &mut out).expect("32 bytes is well within HKDF-SHA256's output limit");
+        out
+    }
 }
 
+/// v404: the OLD backup key (m/525h) as a signer, whatever this wallet's mark says — for the move, and for reading a
+/// copy that a wallet restored from its 12 words finds under the old name.
+pub struct OldBackupKey<'a>(pub &'a RootKey);
+impl crate::storage::BackupSigner for OldBackupKey<'_> {
+    fn portable_pubkey_hex(&self) -> LijResult<String> { RootKey::portable_pubkey_hex(self.0) }
+    fn sign_backup(&self, digest: &[u8; 32]) -> LijResult<String> { self.0.portable_sign_digest(digest) }
+}
+
+/// v404: the backup key as a signer, whatever this wallet's mark says.
+pub struct NewBackupKey<'a>(pub &'a RootKey);
+impl crate::storage::BackupSigner for NewBackupKey<'_> {
+    fn portable_pubkey_hex(&self) -> LijResult<String> { Ok(self.0.backup_pubkey_hex()) }
+    fn sign_backup(&self, digest: &[u8; 32]) -> LijResult<String> { self.0.backup_sign_digest(digest) }
+    fn by_name(&self) -> bool { true }
+}
+
+/// The wallet's signer for its cloud copy: the backup key once this wallet has moved, the m/525h key before (v404).
 impl crate::storage::BackupSigner for RootKey {
     fn portable_pubkey_hex(&self) -> LijResult<String> {
-        RootKey::portable_pubkey_hex(self)
+        self.backup_pubkey_hex_in_use()
     }
     fn sign_backup(&self, digest: &[u8; 32]) -> LijResult<String> {
-        self.portable_sign_digest(digest)
+        if self.backup_is_moved() { self.backup_sign_digest(digest) } else { self.portable_sign_digest(digest) }
     }
+    fn by_name(&self) -> bool { self.backup_is_moved() }
 }
 
 #[cfg(test)]
@@ -478,6 +619,31 @@ mod tests {
         assert_eq!(root.subs_seller_preimage(0), again.subs_seller_preimage(0));
         let secp = Secp256k1::new();
         let _ = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &k).unwrap();
+    }
+
+    // v409 (BOLT 12 Step 2a): an offer entry's payment secret and the offer's own keys are their own derivations —
+    // stable across restores, apart from every other derived secret, and one number never equals another.
+    #[test]
+    fn v409_the_offers_secrets_are_derived_stably_and_apart_from_all_others() {
+        let mnemonic: Mnemonic = TEST_MNEMONIC.parse().unwrap();
+        let root = RootKey::from_mnemonic(&mnemonic, Network::Bitcoin).unwrap();
+        let again = RootKey::from_mnemonic(&mnemonic, Network::Bitcoin).unwrap();
+        assert_eq!(root.offer_preimage(1_796_800_000), again.offer_preimage(1_796_800_000), "a restore re-derives the same secret");
+        assert_ne!(root.offer_preimage(0), root.offer_preimage(1), "each entry is its own secret");
+        assert_ne!(root.offer_preimage(1), root.offer_preimage(1 << 32), "the whole 64-bit number counts");
+        assert_ne!(root.offer_preimage(7), root.lnurlp_preimage(7), "never an address-pool secret");
+        assert_ne!(root.offer_preimage(7), root.push_preimage(7), "never a Push Key");
+        assert_ne!(root.offer_preimage(7), root.subs_seller_preimage(7), "never a selling secret");
+        assert_ne!(root.offer_preimage(0), root.encryption_key(), "and not the persistence key");
+        assert_eq!(root.offer_key(0, 0), again.offer_key(0, 0), "a restore re-derives the offer's signing key");
+        let keys = [root.offer_key(0, 0), root.offer_key(0, 1), root.offer_key(0, 2), root.offer_key(1, 0)];
+        for i in 0..keys.len() { for j in 0..i { assert_ne!(keys[i], keys[j], "the signing key, each route's secret and another offer's key all differ"); } }
+        assert_ne!(root.offer_key(0, 0).secret_bytes(), root.offer_preimage(0), "a key is never an entry's secret");
+        assert_ne!(root.offer_key(0, 0), root.backup_key(), "the offer's key is not the backup key");
+        assert_ne!(root.offer_key(0, 0).secret_bytes(), root.lightning_node_key().unwrap().private_key.secret_bytes(), "and it is no node's key");
+        let (other, _) = RootKey::generate(Network::Bitcoin).unwrap();
+        assert_ne!(other.offer_preimage(0), root.offer_preimage(0), "another seed, another secret");
+        assert_ne!(other.offer_key(0, 0), root.offer_key(0, 0));
     }
 
     // v280 (S49): a Push Key's preimage is its own derivation — stable across restores, distinct
@@ -578,6 +744,66 @@ mod tests {
             "bc1qrffjk8zt6uqsv376pfeqkz524llh425m96neru",
             "static_remotekey_xpriv child 0 must match the pinned address for legacy scan paths"
         );
+    }
+
+
+    /// v404: the backup key, its public half, its name and a write word, pinned to values worked out outside the
+    /// engine (Python: PBKDF2 → the master secret → HKDF-SHA256 by hand → secp256k1 by hand → sha256).
+    #[test]
+    fn v404_the_backup_key_is_its_own_stable_derivation_with_pinned_values() {
+        let mnemonic: Mnemonic = TEST_MNEMONIC.parse().unwrap();
+        let root = RootKey::from_mnemonic(&mnemonic, Network::Bitcoin).unwrap();
+        assert_eq!(hex::encode(root.backup_key().secret_bytes()), "8b2913d4f78edfd4050a5378896aaa843ea243e31b32f9076fb818c2f0b63395");
+        assert_eq!(root.backup_pubkey_hex(), "02402e513bb98f1d44fbf7cb4400732e63c2fc8b15f04d2bec2996a572d716126c");
+        assert_eq!(root.backup_name(), "54e8255fbd18e88e995c158c118e449e2eeb33170c181a88cb7af45503eabcd9");
+        let mut holder = [7u8; 33]; holder[0] = 2;
+        assert_eq!(hex::encode(root.kit_write_word(&holder)), "fc813a227f765ab09c04673c02ed3dbc32f875acb959ac8f0953f9ca6a52a9e2");
+        let mut other = holder; other[32] = 8;
+        assert_ne!(root.kit_write_word(&holder), root.kit_write_word(&other), "another holder, another word");
+        // apart from every other key the words make
+        assert_ne!(root.backup_key().secret_bytes(), root.lightning_node_key().unwrap().private_key.secret_bytes(), "not the Lightning seed");
+        assert_ne!(root.backup_key().secret_bytes(), root.tower_key(&holder), "not a tower key");
+        assert_ne!(root.backup_key().secret_bytes(), root.voucher_key());
+        assert_ne!(root.backup_name(), root.backup_name_old().unwrap());
+        assert_ne!(root.backup_pubkey_hex(), root.portable_pubkey_hex().unwrap());
+        // other words, other key
+        let (r2, _) = RootKey::generate(Network::Bitcoin).unwrap();
+        assert_ne!(r2.backup_pubkey_hex(), root.backup_pubkey_hex());
+    }
+
+    /// v404: which key signs follows the mark, and a signature made by each verifies under its own public key only.
+    #[test]
+    fn v404_the_signer_in_use_follows_the_mark() {
+        use crate::storage::BackupSigner;
+        use bitcoin::secp256k1::{ecdsa::Signature, Message, PublicKey, Secp256k1};
+        let mnemonic: Mnemonic = TEST_MNEMONIC.parse().unwrap();
+        let root = RootKey::from_mnemonic(&mnemonic, Network::Bitcoin).unwrap();
+        let copy = root.clone();
+        let d = [9u8; 32];
+        let verifies = |pk_hex: &str, sig_hex: &str| {
+            let secp = Secp256k1::new();
+            let pk = PublicKey::from_slice(&hex::decode(pk_hex).unwrap()).unwrap();
+            let sig = Signature::from_compact(&hex::decode(sig_hex).unwrap()).unwrap();
+            secp.verify_ecdsa(&Message::from_slice(&d).unwrap(), &sig, &pk).is_ok()
+        };
+        // before the move: the m/525h key, the challenge by GET, the label the key — as every engine to v403
+        assert!(!root.backup_is_moved() && !BackupSigner::by_name(&root));
+        assert_eq!(BackupSigner::portable_pubkey_hex(&root).unwrap(), root.portable_pubkey_hex().unwrap());
+        assert_eq!(root.backup_label().unwrap(), root.portable_pubkey_hex().unwrap());
+        let s_old = BackupSigner::sign_backup(&root, &d).unwrap();
+        assert!(verifies(&root.portable_pubkey_hex().unwrap(), &s_old) && !verifies(&root.backup_pubkey_hex(), &s_old));
+        // the two fixed signers do not look at the mark
+        assert_eq!(OldBackupKey(&root).portable_pubkey_hex().unwrap(), root.portable_pubkey_hex().unwrap());
+        assert_eq!(NewBackupKey(&root).portable_pubkey_hex().unwrap(), root.backup_pubkey_hex());
+        assert!(NewBackupKey(&root).by_name() && !OldBackupKey(&root).by_name());
+        // the move: every copy of the key sees it
+        root.set_backup_moved();
+        assert!(copy.backup_is_moved() && BackupSigner::by_name(&copy));
+        assert_eq!(BackupSigner::portable_pubkey_hex(&copy).unwrap(), root.backup_pubkey_hex());
+        assert_eq!(copy.backup_label().unwrap(), root.backup_name());
+        let s_new = BackupSigner::sign_backup(&copy, &d).unwrap();
+        assert!(verifies(&root.backup_pubkey_hex(), &s_new) && !verifies(&root.portable_pubkey_hex().unwrap(), &s_new));
+        assert_eq!(OldBackupKey(&copy).portable_pubkey_hex().unwrap(), root.portable_pubkey_hex().unwrap(), "the old signer still signs with the old key after the move");
     }
 
     /// Pinned-vector test for the LiJ identity key at m/525h.

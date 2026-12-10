@@ -240,10 +240,29 @@ type LijChainMonitor = ChainMonitor<
 >;
 
 /// 0.2: the ChannelManager takes a MessageRouter (onion-message routing for BOLT 12 /
-/// async payments). LiJ uses neither; the default router over our graph satisfies the bound.
-type LijMessageRouter = Arc<lightning::onion_message::messenger::DefaultMessageRouter<
+/// async payments).
+/// v405, BOLT 12 STAGE 0 (docs/design/bolt12/stage0-r1.md, -r2.md): the router is our own. The library's default
+/// sends an onion message straight to the destination's first node; a LiJ wallet connects to its provider only, so
+/// a message for any other node goes through the provider. It is asked only when an onion message is made — which
+/// happens only with the BOLT 12 test switch on.
+type LijMessageRouter = Arc<crate::offers_stage0::ViaProviderRouter<
     LijNetworkGraph, DynLogger, Arc<KeysManager>,
 >>;
+
+/// v405, BOLT 12 STAGE 0: the library's onion messenger. It stands in the peer manager's onion-message slot behind
+/// offers_stage0::OnionSlot (to v407 a switch stood there and it was "ignore" when off; v408 took the switch out). Offers go to the channel
+/// manager through the test's recorder; async payments, DNS names and custom onion messages stay "ignore".
+pub type LijOnionMessenger = lightning::onion_message::messenger::OnionMessenger<
+    Arc<KeysManager>,
+    Arc<KeysManager>,
+    DynLogger,
+    Arc<LijChannelManager>,
+    LijMessageRouter,
+    Arc<crate::offers_stage0::Stage0Offers<Arc<LijChannelManager>>>,
+    Arc<IgnoringMessageHandler>,
+    Arc<IgnoringMessageHandler>,
+    Arc<IgnoringMessageHandler>,
+>;
 
 type LijRouter = Arc<DefaultRouter<
     LijNetworkGraph,
@@ -442,10 +461,141 @@ pub fn quote_self_hop_fee_msat(amount_msat: u64, downstream_fees_msat: u64) -> u
 /// lsp_first_hop_policy sighting, reads routes[0].total_fees_msat (LND emits
 /// int64s as strings), and returns the TOTAL sender fee in msat for
 /// delivering amount_msat: downstream + self-hop-on-(amount+downstream).
+/// BOLT 12 STEP 1 (docs/design/bolt12/step1-r2.md, section 3 — DP 2026-12-08 06:51 "Fold it in now and test it
+/// well."): THE ONE READING OF WHAT IS TO BE PAID. Every send function that parsed the invoice text at its top now
+/// reads it here. For an invoice (BOLT 11) each answer below is the expression that function held before, moved
+/// here unchanged (`the_one_reading_tests` holds each against the old expression). For the handle of an offer's
+/// invoice (`offerpay:<request id>`, crate::offers) the answers describe the payment in its OPEN FORM: a plain
+/// payment to the FIRST NODE of the chosen hidden route, of the amount that must arrive there.
+pub(crate) enum PayText {
+    Invoice(Box<lightning_invoice::Bolt11Invoice>),
+    Offer(Box<crate::offers::OfferPay>),
+}
+
+/// Read the text a send function was handed: the handle of an offer's invoice, else an invoice. A handle whose
+/// invoice is not paid (none kept, paid before, expired, …) refuses with "offer:<code>".
+pub(crate) fn pay_text(text: &str) -> LijResult<PayText> {
+    if let Some(view) = crate::offers::pay_view(text, crate::storage::now_ms() / 1000) {
+        return view.map(|of| PayText::Offer(Box::new(of))).map_err(LijError::Payment);
+    }
+    let invoice = text.trim().parse::<lightning_invoice::Bolt11Invoice>()
+        .map_err(|e| LijError::Payment(format!("Invalid invoice: {:?}", e)))?;
+    Ok(PayText::Invoice(Box::new(invoice)))
+}
+
+impl PayText {
+    /// The payment hash and what the payee's onion carries.
+    pub(crate) fn identity(&self) -> LijResult<(lightning::types::payment::PaymentHash, lightning::ln::channelmanager::RecipientOnionFields)> {
+        match self {
+            // v194 (S29) / v187 (S27): payment_parameters_from_invoice ERRORS on amountless invoices, and only the
+            // identity pair is used. Amount-ful invoices take the ORIGINAL call; amountless constructs the same pair.
+            PayText::Invoice(invoice) => if invoice.amount_milli_satoshis().is_some() {
+                let (h, o, _route_params) =
+                    payment_parameters_from_invoice(invoice)
+                    .map_err(|e| LijError::Payment(format!("Invoice params error: {:?}", e)))?;
+                Ok((h, o))
+            } else {
+                use bitcoin::hashes::Hash as _;
+                Ok((
+                    lightning::types::payment::PaymentHash(invoice.payment_hash().to_byte_array()),
+                    lightning::ln::channelmanager::RecipientOnionFields::secret_only(
+                        *invoice.payment_secret(),
+                    ),
+                ))
+            },
+            // the hidden route carries what the payee needs: the onion's own fields are empty (the library's own form)
+            PayText::Offer(of) => Ok((of.payment_hash, lightning::ln::channelmanager::RecipientOnionFields::spontaneous_empty())),
+        }
+    }
+    pub(crate) fn payment_hash_bytes(&self) -> [u8; 32] {
+        match self {
+            PayText::Invoice(invoice) => { use bitcoin::hashes::Hash as _; invoice.payment_hash().to_byte_array() }
+            PayText::Offer(of) => of.payment_hash.0,
+        }
+    }
+    /// What must arrive at the destination: the invoice's own amount (None for an open invoice); for an offer the
+    /// payee's amount and the hidden route's fee on it.
+    pub(crate) fn amount_msat(&self) -> Option<u64> {
+        match self {
+            PayText::Invoice(invoice) => invoice.amount_milli_satoshis(),
+            PayText::Offer(of) => Some(of.must_arrive_msat),
+        }
+    }
+    /// The destination: the invoice's payee; for an offer the hidden route's first node.
+    pub(crate) fn dest_pubkey_hex(&self) -> String {
+        match self {
+            PayText::Invoice(invoice) => hex::encode(invoice.recover_payee_pub_key().serialize()),
+            PayText::Offer(of) => hex::encode(of.first_node.serialize()),
+        }
+    }
+    /// The final block delta: the invoice's; for an offer the hidden route's and the wallet's added blocks.
+    pub(crate) fn final_cltv_delta(&self) -> u32 {
+        match self {
+            PayText::Invoice(invoice) => invoice.min_final_cltv_expiry_delta() as u32,
+            PayText::Offer(of) => of.final_cltv_delta,
+        }
+    }
+    /// The route hints for the provider's route call, in LND's form. An offer has none: its first node is public.
+    pub(crate) fn route_hints_json(&self) -> Vec<serde_json::Value> {
+        match self {
+            PayText::Invoice(invoice) => invoice.route_hints().iter().map(|hint| {
+                serde_json::json!({
+                    "hop_hints": hint.0.iter().map(|hop| {
+                        serde_json::json!({
+                            "node_id": hex::encode(hop.src_node_id.serialize()),
+                            "chan_id": hop.short_channel_id.to_string(),
+                            "fee_base_msat": hop.fees.base_msat,
+                            "fee_proportional_millionths": hop.fees.proportional_millionths,
+                            "cltv_expiry_delta": hop.cltv_expiry_delta as u32,
+                        })
+                    }).collect::<Vec<_>>(),
+                })
+            }).collect(),
+            PayText::Offer(_) => Vec::new(),
+        }
+    }
+    /// May the payment be made in shards.
+    pub(crate) fn supports_mpp(&self) -> bool {
+        match self {
+            PayText::Invoice(invoice) => invoice.features()
+                .map(|f| f.supports_basic_mpp())
+                .unwrap_or(false),
+            PayText::Offer(of) => of.supports_mpp,
+        }
+    }
+    pub(crate) fn offer(&self) -> Option<&crate::offers::OfferPay> {
+        match self { PayText::Offer(of) => Some(of), PayText::Invoice(_) => None }
+    }
+    /// The total a shard plan is made for, over `channels` usable channels: the amount itself; for an offer with
+    /// the room each further shard's base fee needs (crate::offers::plan_total_msat — the hidden end does not
+    /// spend the room).
+    pub(crate) fn plan_total_msat(&self, amount_msat: u64, channels: usize) -> LijResult<u64> {
+        match self {
+            PayText::Invoice(_) => Ok(amount_msat),
+            PayText::Offer(of) => crate::offers::plan_total_msat(of.payee_msat, of.hidden.payinfo.fee_base_msat, of.hidden.payinfo.fee_proportional_millionths, channels)
+                .ok_or_else(|| LijError::Payment(crate::offers::refusal("amount_above_maximum"))),
+        }
+    }
+}
+
+/// BOLT 12 Step 1: what Review shows for an offer's invoice, from what the fee quote worked out for the open form.
+/// In: the amount the quote was made for (what must arrive at the hidden route's first node) and the open route's
+/// fee. Out: (the payee's amount, the open route's fee and the hidden route's fee). Any other text: unchanged.
+pub fn offer_quote_view(text: &str, amount_msat: u64, fee_msat: u64) -> (u64, u64) {
+    match crate::offers::pay_view(text, crate::storage::now_ms() / 1000) {
+        Some(Ok(of)) => (of.payee_msat, fee_msat.saturating_add(of.must_arrive_msat.saturating_sub(of.payee_msat))),
+        _ => (amount_msat, fee_msat),
+    }
+}
+
 /// v216: invoice amount in msat — invoice-fixed, else the override (sats),
 /// else an error naming the open-invoice case. Core-side so lij-wasm needs
 /// no lightning-invoice dependency of its own.
+/// BOLT 12 Step 1: for the handle of an offer's invoice, the amount that must arrive at the hidden route's first node.
 pub fn invoice_amount_msat(bolt11: &str, amount_sats_override: Option<u64>) -> Result<u64, crate::error::LijError> {
+    if let Some(view) = crate::offers::pay_view(bolt11, crate::storage::now_ms() / 1000) {
+        return view.map(|of| of.must_arrive_msat).map_err(crate::error::LijError::Payment);
+    }
     let inv = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>()
         .map_err(|e| crate::error::LijError::Payment(format!("invoice decode: {:?}", e)))?;
     match inv.amount_milli_satoshis() {
@@ -630,6 +780,8 @@ pub struct LijNode {
     output_sweeper: Option<Arc<crate::sweeper::LijOutputSweeper>>,
     channel_manager: Option<Arc<LijChannelManager>>,
     peer_manager: Option<Arc<LijPeerManagerType>>,
+    /// v405, BOLT 12 STAGE 0: set with the peer manager, and ONLY when the BOLT 12 test switch was on then.
+    onion_messenger: Option<Arc<LijOnionMessenger>>,
     broadcaster: Arc<LijBroadcaster>,
     fee_estimator: Arc<LijFeeEstimator>,
     chain_filter: Arc<LijChainFilter>,
@@ -797,6 +949,9 @@ pub struct LspRoutePreparation {
     pub amount_msat: u64,
     /// Destination pubkey hex — for logging.
     pub dest_pubkey_hex: String,
+    /// BOLT 12 Step 1: Some when this is a payment of an offer's invoice — the route is then given its hidden end
+    /// directly before it is handed to the library (apply_lsp_route_and_send). None for an invoice.
+    pub offer: Option<crate::offers::OfferPay>,
 }
 
 /// MPP (v158): one shard of a multipath payment — which wallet→LSP channel
@@ -1668,6 +1823,7 @@ impl LijNode {
             output_sweeper: None,
             channel_manager: None,
             peer_manager: None,
+            onion_messenger: None,
             broadcaster,
             fee_estimator,
             chain_filter,
@@ -1955,6 +2111,10 @@ impl LijNode {
             // would let any peer open inbound (and we'd reject browser-wallet
             // unfriendly defaults like announced channels at handshake time).
             c.manually_accept_inbound_channels = true;
+            // v405, BOLT 12 STAGE 0: an invoice that comes back for an offer is handed to the engine
+            // (Event::InvoiceReceived) and is NOT paid by the library. Stage 0 only records it; paying is Step 1.
+            // No wallet asks an offer for anything unless the BOLT 12 test switch is on.
+            c.manually_handle_bolt12_invoices = true;
             // ldk-0.2 phase 4: a splice changes a channel's funding outpoint, and the escape kit,
             // recover-close, the registry records, the chain coordinator's watch set and the
             // adapter's lease all key on it. Inbound splices stay REJECTED (LDK's default,
@@ -1969,7 +2129,7 @@ impl LijNode {
         let monitor_refs: Vec<&ChannelMonitor<crate::signer::LijChannelSigner>> =
             monitors.iter().map(|(_, m)| m).collect();   // 0.2: read args take shared refs
         let message_router: LijMessageRouter = Arc::new(
-            lightning::onion_message::messenger::DefaultMessageRouter::new(network_graph.clone(), keys_manager.clone()),
+            crate::offers_stage0::ViaProviderRouter::new(network_graph.clone(), keys_manager.clone(), crate::offers_stage0::log()),
         );
         let read_args = ChannelManagerReadArgs::new(
             keys_manager.clone(),
@@ -2131,6 +2291,7 @@ impl LijNode {
             output_sweeper: Some(output_sweeper),
             channel_manager: Some(channel_manager),
             peer_manager: None,
+            onion_messenger: None,
             broadcaster: broadcaster_typed,
             fee_estimator: fee_estimator_typed,
             chain_filter: chain_filter_typed,
@@ -2249,7 +2410,7 @@ impl LijNode {
         let chain_params = ChainParameters { network: self.network, best_block };
 
         let message_router: LijMessageRouter = Arc::new(
-            lightning::onion_message::messenger::DefaultMessageRouter::new(self.network_graph.clone(), self.keys_manager.clone()),
+            crate::offers_stage0::ViaProviderRouter::new(self.network_graph.clone(), self.keys_manager.clone(), crate::offers_stage0::log()),
         );
         let cm = ChannelManager::new(
             fee_estimator,
@@ -2290,6 +2451,7 @@ impl LijNode {
                 log::info!("[Phase F-2 diag] create-path UserConfig.negotiate_scid_privacy = {}", config.channel_handshake_config.negotiate_scid_privacy);
                 // Phase E (LSPS2): see restore-path config — same reasoning.
                 config.manually_accept_inbound_channels = true;
+                config.manually_handle_bolt12_invoices = true;   // v405, BOLT 12 STAGE 0 — see the restore path
                 config.reject_inbound_splices = true;   // ldk-0.2 phase 4 — see the restore-path note
                 // Phase F-3 diagnostic: see restore-path block.
                 config
@@ -2311,7 +2473,29 @@ impl LijNode {
         let logger: DynLogger = Arc::new(LijLogger);
         let ignoring = Arc::new(IgnoringMessageHandler {});
 
-        let message_handler = build_message_handler(channel_manager, ignoring, self.cooperative_chain.clone());
+        // v405, BOLT 12 STAGE 0: the onion messenger, behind the switch (read here, once). Its router is the channel
+        // manager's own kind (a new one over the same graph); the channel manager answers offers messages through
+        // the test's recorder. v408 (S76 Wed 2026-12-09, DP 00:05): the switch is gone — the slot is the messenger in every wallet.
+        let onion_messenger: Arc<LijOnionMessenger> = Arc::new(lightning::onion_message::messenger::OnionMessenger::new(
+            self.keys_manager.clone(),
+            self.keys_manager.clone(),
+            logger.clone(),
+            channel_manager.clone(),
+            Arc::new(crate::offers_stage0::ViaProviderRouter::new(self.network_graph.clone(), self.keys_manager.clone(), crate::offers_stage0::log())),
+            Arc::new(crate::offers_stage0::Stage0Offers::new(channel_manager.clone(), crate::offers_stage0::log())),
+            Arc::clone(&ignoring),
+            Arc::clone(&ignoring),
+            Arc::clone(&ignoring),
+        ));
+        self.onion_messenger = Some(onion_messenger.clone());
+        // v412 (BOLT 12 Step 3, way 2 — DP 2026-12-09 17:49 "Way 2 sounds good."): the library is told THIS WALLET'S
+        // OWN SIGNING KEYS for its multiple use invoices (numbers 0 to 7, the ones offer_recv_adopt knows), at every
+        // start and before any payment can arrive. An async payment whose request names a code signed by one of them
+        // is then taken (the one changed place of the library, ln/channelmanager.rs, the AsyncBolt12Offer arm).
+        channel_manager.lij_set_own_offer_keys((0u32..8).map(|n| self.offer_recv_signing(n).1).collect());
+        let switched = Arc::new(crate::offers_stage0::OnionSlot::new(onion_messenger));
+
+        let message_handler = build_message_handler(channel_manager, ignoring, switched, self.cooperative_chain.clone());
 
         let peer_manager = PeerManager::new(
             message_handler,
@@ -2415,6 +2599,18 @@ impl LijNode {
         self.output_sweeper
             .as_ref()
             .map(|s| s.as_ref() as &dyn lightning::chain::Confirm)
+    }
+
+    /// v406: ask the sweeper for the spend of every output that is due (crate::sweeper::ask_sweep) — called by
+    /// background_tick every 30 ticks. `true` when the library ran to its end; a refusal is logged, never a stop.
+    pub fn sweep_due_outputs(&self) -> bool {
+        match self.output_sweeper.as_ref() {
+            Some(s) => match crate::sweeper::ask_sweep(s) {
+                Ok(()) => true,
+                Err(why) => { log::warn!("[sweep] v406: asked, not done: {why}"); false }
+            },
+            None => false,
+        }
     }
 
     /// v102: how many tracked sweeper outputs are still awaiting their first
@@ -3021,6 +3217,11 @@ impl LijNode {
                         "PaymentClaimable: hash={:?} amount_msat={}",
                         payment_hash, amount_msat
                     );
+                    // BOLT 12 (DP 2026-12-08 07:09, the hold test read incomplete in the Record): the Record's line
+                    if self.onion_messenger.is_some() && matches!(purpose, lightning::events::PaymentPurpose::Bolt12OfferPayment { .. }) {
+                        crate::offers_stage0::log().line(format!("a Lightning payment for an invoice this wallet gave for its offer arrived: {} msat (payment hash {}…)",
+                            amount_msat, &hex::encode(payment_hash.0)[..12]));
+                    }
                     // Extract preimage from purpose
                     match purpose {
                         lightning::events::PaymentPurpose::Bolt11InvoicePayment { payment_preimage: Some(preimage), .. }
@@ -3035,6 +3236,22 @@ impl LijNode {
                                 hashes_to_fail.lock().unwrap().push(payment_hash);
                             } else {
                                 preimages_to_claim.lock().unwrap().push(preimage);
+                            }
+                        }
+                        // v409, BOLT 12 STEP 2a (docs/design/bolt12/step2a-r3.md 3 and 5.6): a payment for an invoice the
+                        // provider's offers helper issued on one of THIS WALLET'S OWN entries — the route's own data
+                        // carries the entry's number (offers_recv.rs). The wallet is this payment's last node and did
+                        // not make the invoice, so it is neither taken nor sent back in this pass: it WAITS for its
+                        // amount check (offer_recv_take, driven by the page as the Subscriptions' take is). While a
+                        // move's closing transaction is being made it goes back, as in the arms above and below.
+                        lightning::events::PaymentPurpose::Bolt12OfferPayment { payment_preimage: None, ref payment_context, .. }
+                            if crate::offers_recv::entry_index(payment_context.invoice_request.payer_note_truncated.as_ref().map(|n| n.0.as_str())).is_some() =>
+                        {
+                            if self.move_close_freezes_receiving() {
+                                log::warn!("[move-close] a payment of {amount_msat} msat arrived on this wallet's offer while the move's closing transaction is being made — it is sent back");
+                                hashes_to_fail.lock().unwrap().push(payment_hash);
+                            } else if let Some(index) = crate::offers_recv::entry_index(payment_context.invoice_request.payer_note_truncated.as_ref().map(|n| n.0.as_str())) {
+                                self.offer_recv_note_waiting(&hex::encode(payment_hash.0), amount_msat, index);
                             }
                         }
                         _ => {
@@ -3118,6 +3335,18 @@ impl LijNode {
                                 // only with a known subscriber's tag for an unpaid number — else it goes back.
                                 log::info!("PaymentClaimable on selling hash {} (index {}) — held for its subscription tag check", &hash_hex[..16], idx);
                                 self.subs_seller_note_waiting(&hash_hex, amount_msat);
+                            } else if let Some(index) = self.offer_recv_plain_search(&hash_hex) {
+                                // v411, BOLT 12 STEP 2b (docs/design/bolt12/step2b-r2.md section 3, "THE CLAIM" — DP
+                                // 2026-12-09 11:40 "Go on 2b. All the way to the end."): THE ONE BRANCH ADDED TO THIS
+                                // ARM. The provider's own plain payment on the hash of one of THIS WALLET'S OWN
+                                // entries: a payment on the wallet's code had no room, the provider opened a channel
+                                // and sent this for the invoice's amount less its opening fee. It is neither taken
+                                // nor sent back here: it WAITS for its amount check (offer_recv_take), as a payment
+                                // over the wallet's own route does. Reached only after every search above found
+                                // nothing and before the payment would go back; the move's two refusals above stand
+                                // before it. `index` None: a wallet restored from its words that its provider's
+                                // helper has not answered yet — the entry's number is read from the helper's record.
+                                self.offer_recv_note_waiting_plain(&hash_hex, amount_msat, index);
                             } else if pool_readable {
                                 log::warn!(
                                     "PaymentClaimable for {} but this device holds no preimage and derivation finds none — failing back so the sender is not left hanging",
@@ -3173,6 +3402,10 @@ impl LijNode {
                         "PaymentSent: id={:?} hash={:?} fee_paid_msat={:?}",
                         payment_id, payment_hash, fee_paid_msat
                     );
+                    // BOLT 12 Step 1: an offer's invoice is one payment — the kept invoice with this hash is marked paid
+                    if crate::offers::asks().mark_paid(&payment_hash.0) {
+                        crate::offers_stage0::log().line(format!("Step 1: the Lightning payment of an offer's invoice is sent (payment hash {}…)", &hex::encode(payment_hash.0)[..12]));
+                    }
                     // v8: record outcome for send_payment_with_retries polling.
                     // Keyed by payment_id — every attempt has a fresh PaymentId.
                     if let Some(pid) = payment_id {
@@ -3731,6 +3964,7 @@ impl LijNode {
                             closing_txid_hex: None,
                             destination_address: None,
                             sweep_txid_hex: None,
+                            sweep_rule_ver: None,   // v407: set when the watcher's rule records or re-checks the sweep id
                             coop_close_tx_hex,
                             holder_commitment_txid_hex,
                             closing_confirmed: false,
@@ -3785,6 +4019,29 @@ impl LijNode {
                     } else {
                         log::info!("[Event] FundingTxBroadcastSafe for {:?} (not a pool channel; LDK broadcasts wallet-funded opens itself)", channel_id);
                     }
+                }
+                // v405, BOLT 12 STAGE 0: the invoice that came back for an offer this wallet asked (a test call). The
+                // library has checked it against the request it sent (the signature, the payer's own data). Stage 0
+                // records it and gives the payment up — nothing is paid.
+                lightning::events::Event::InvoiceReceived { payment_id, invoice, .. } => {
+                    let firsts: Vec<String> = invoice.payment_paths().iter().map(|p| match p.introduction_node() {
+                        lightning::blinded_path::IntroductionNode::NodeId(pk) => format!("{}…", crate::offers_stage0::short(pk)),
+                        lightning::blinded_path::IntroductionNode::DirectedShortChannelId(..) => "a channel number".to_string(),
+                    }).collect();
+                    crate::offers_stage0::log().line(format!(
+                        "THE INVOICE IS BACK AND CHECKED (request {}…): {} msat, signed by {}…, {} payment route(s), first node(s) [{}], good for {} s.",
+                        &hex::encode(payment_id.0)[..12], invoice.amount_msats(), crate::offers_stage0::short(&invoice.signing_pubkey()),
+                        firsts.len(), firsts.join(", "), invoice.relative_expiry().as_secs()
+                    ));
+                    // Step 1 (prepared): an invoice for a request made by `offer_ask` is kept for Review and Send. The
+                    // library's own entry is given up either way — this wallet pays by a route it builds itself.
+                    let provider = self.active_lsp.as_ref()
+                        .and_then(|a| hex::decode(&a.info.pubkey).ok())
+                        .and_then(|b| bitcoin::secp256k1::PublicKey::from_slice(&b).ok());
+                    if crate::offers::asks().invoice_back(&payment_id.0, invoice.clone(), provider.as_ref()) {
+                        crate::offers_stage0::log().line(format!("the invoice of request {}… is kept for Review", &hex::encode(payment_id.0)[..12]));
+                    }
+                    cm.abandon_payment(payment_id);
                 }
                 _ => {
                     // Other events logged generically above; no specific action needed.
@@ -4044,9 +4301,31 @@ impl LijNode {
             });
         }
 
+        // v406: every 30 seconds the sweeper is asked to build and send the spend of every output that is due. Since
+        // the move to library 0.2 nothing else makes it do so (crate::sweeper::ask_sweep has the whole account). It
+        // stands after the drain above, so an output handed over by this tick's events is among those asked for.
+        if crate::sweeper::sweep_ask_due(tick_count) {
+            self.sweep_due_outputs();
+        }
+
         // Every 10 seconds: peer keepalive
         if tick_count % 10 == 0 {
             pm.timer_tick_occurred();
+            // v405, BOLT 12 STAGE 0 (only with the test switch on — the field is None otherwise): the onion
+            // messenger's own timer (it drops what waited too long) and its events (the only one expected here is "a
+            // connection is needed", which this wallet cannot make — it is recorded and nothing is done).
+            if let Some(om) = self.onion_messenger.as_ref() {
+                use lightning::events::EventsProvider;
+                use lightning::ln::msgs::OnionMessageHandler;
+                om.timer_tick_occurred();
+                om.process_pending_events(&|event: lightning::events::Event| -> Result<(), lightning::events::ReplayEvent> {
+                    crate::offers_stage0::log().line(format!("the onion messenger's event: {}", match &event {
+                        lightning::events::Event::ConnectionNeeded { node_id, .. } => format!("a connection to {}… is asked for (this wallet connects to its provider only)", crate::offers_stage0::short(node_id)),
+                        _ => "another kind".to_string(),
+                    }));
+                    Ok(())
+                });
+            }
         }
 
         // Phase 1c-write Step 3: every 30 seconds, retry any registry uploads
@@ -4617,116 +4896,30 @@ impl LijNode {
                 })
                 .unwrap_or_default();
             crate::perf::spawn("background_tick#4", async move {
+                let sweep_log = crate::closed_channel_log::ClosedChannelLog::new(storage.clone());   // v407
                 let log = crate::closed_channel_log::ClosedChannelLog::new(storage);
                 if let Err(e) = watcher
-                    .poll_pending_closes(log, independent, &root_key, network, counter, now, &funded_by_us)
+                    .poll_pending_closes(log, independent.clone(), &root_key, network, counter, now, &funded_by_us)
                     .await
                 {
                     log::warn!("closed_channel_watcher poll failed: {e}");
                 }
-            });
-        }
-
-        // Sweep-tx surfacing: one hop past the closing-tx watcher. For a resolved
-        // force close, find what spent the closing tx's to_local output (the CSV
-        // sweep to BIP84) and persist sweep_txid_hex. Independent observation
-        // only — no chain mutation. Shares the 60-tick cadence. Coops are skipped
-        // (they pay BIP84 directly in the closing tx, with no separate sweep).
-        #[cfg(target_arch = "wasm32")]
-        if tick_count % 60 == 0 {
-            let storage = self.storage.clone();
-            let independent = self.independent.clone();
-            let network = self.network;
-            crate::perf::spawn("background_tick#5", async move {
-                use std::str::FromStr;
-                let log = crate::closed_channel_log::ClosedChannelLog::new(storage);
-                let records = match log.list() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::warn!("[sweep_resolve] list failed: {e}");
-                        return;
-                    }
-                };
-                for r in records.into_iter().filter(|r| {
-                    r.sweep_txid_hex.is_none()
-                        && r.closing_txid_hex.is_some()
-                        && r.destination_address.is_some()
-                        && r.kind == crate::closed_channel_log::CloseKind::Force
-                }) {
-                    let closing_txid = match r.closing_txid_hex.as_ref() {
-                        Some(t) => t.clone(),
-                        None => continue,
-                    };
-                    let dest = match r.destination_address.as_ref() {
-                        Some(d) => d.clone(),
-                        None => continue,
-                    };
-                    // Our to_local scriptpubkey (hex), from the resolved dest
-                    // address. Unresolved sentinels (e.g. "unmatched - check
-                    // on-chain") fail to parse and are skipped.
-                    let our_spk_hex = match bitcoin::Address::from_str(&dest) {
-                        Ok(a) => match a.require_network(network) {
-                            Ok(a) => hex::encode(a.script_pubkey().as_bytes()),
-                            Err(_) => continue,
-                        },
-                        Err(_) => continue,
-                    };
-                    // Locate the to_local vout in the closing tx by scriptpubkey.
-                    let closing_tx = match independent.fetch_tx(&closing_txid).await {
-                        Ok(t) => t,
-                        Err(e) => {
-                            log::debug!("[sweep_resolve] fetch_tx({closing_txid}) failed: {e}");
-                            continue;
-                        }
-                    };
-                    let vout = match closing_tx
-                        .vouts
-                        .iter()
-                        .position(|v| v.scriptpubkey == our_spk_hex)
-                    {
-                        Some(i) => i,
-                        None => continue,
-                    };
-                    // Whatever spent that output is the sweep.
-                    let outspends = match independent.fetch_tx_outspends(&closing_txid).await {
-                        Ok(o) => o,
-                        Err(e) => {
-                            log::debug!("[sweep_resolve] outspends({closing_txid}) failed: {e}");
-                            continue;
-                        }
-                    };
-                    let spend = match outspends.get(vout) {
-                        Some(s) => s,
-                        None => continue,
-                    };
-                    if !spend.spent {
-                        continue;
-                    }
-                    let sweep_txid = match spend.txid.as_ref() {
-                        Some(t) => t.clone(),
-                        None => continue,
-                    };
-                    // Wait for a confirmation before recording — a mempool sweep
-                    // can still be replaced.
-                    if !spend.status.as_ref().map(|s| s.confirmed).unwrap_or(false) {
-                        continue;
-                    }
-                    match log.update_by_channel_id(&r.channel_id_hex, |rec| {
-                        rec.sweep_txid_hex = Some(sweep_txid.clone());
-                    }) {
-                        Ok(true) => log::info!(
-                            "[sweep_resolve] {} sweep_txid={}",
-                            r.channel_id_hex, sweep_txid
-                        ),
-                        Ok(false) => {}
-                        Err(e) => log::warn!(
-                            "[sweep_resolve] update {} failed: {e}",
-                            r.channel_id_hex
-                        ),
-                    }
+                // v407: the sweep of a close, by one rule (closed_channel_watcher::look_for_sweep). It follows the
+                // poll above in the same task, so a close resolved this minute is looked at this minute.
+                if let Err(e) = watcher.resolve_sweeps(sweep_log, independent, &root_key, network, counter).await {
+                    log::warn!("closed_channel_watcher sweep look failed: {e}");
                 }
             });
         }
+
+        // v407: the walker that stood here ("Sweep-tx surfacing", task background_tick#5) is gone. It took whatever
+        // spent the output paying the record's destination address as the sweep. For a close by this wallet's own
+        // transaction that address is never known (the output is a timelocked script; the record says "unmatched"), so
+        // it passed every such record by; for a close by the provider's transaction on a pinned channel the
+        // destination is the wallet's on-chain address itself, so it would record the wallet user's own later spend of
+        // that coin as "the sweep" (read in the code; no field record of it has been seen), and it asked the outside
+        // sources about every such record every minute until then. The sweep is now found by the watcher's one rule
+        // (closed_channel_watcher::resolve_sweeps, called above).
 
         // Funding-outpoint spend walker. FLAP FIX (2026-06-02): formerly ran
         // first at tick 30 then every 600 ticks (~10 min), which left a cold
@@ -7483,29 +7676,15 @@ impl LijNode {
         let _ = self.channel_manager.as_ref()
             .ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
 
-        let invoice = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>()
-            .map_err(|e| LijError::Payment(format!("Invalid invoice: {:?}", e)))?;
+        // BOLT 12 Step 1: the one reading (pay_text) — an invoice, or the handle of an offer's invoice in its open form.
+        let pay = pay_text(bolt11)?;
 
         // v194 (S29): the v187 treatment, applied to the Phase10b prepare —
         // payment_parameters_from_invoice ERRORS on amountless invoices, and
         // only the identity pair is used here (route_params was already
         // discarded; the B1 override below supplies the user amount).
-        // Amount-ful invoices take the ORIGINAL call, byte-identical
-        // (prime directive: working sends are untouchable).
-        let (payment_hash, recipient_onion) = if invoice.amount_milli_satoshis().is_some() {
-            let (h, o, _route_params) =
-                payment_parameters_from_invoice(&invoice)
-                .map_err(|e| LijError::Payment(format!("Invoice params error: {:?}", e)))?;
-            (h, o)
-        } else {
-            use bitcoin::hashes::Hash as _;
-            (
-                lightning::types::payment::PaymentHash(invoice.payment_hash().to_byte_array()),
-                lightning::ln::channelmanager::RecipientOnionFields::secret_only(
-                    *invoice.payment_secret(),
-                ),
-            )
-        };
+        // Amount-ful invoices take the ORIGINAL call (now inside PayText::identity).
+        let (payment_hash, recipient_onion) = pay.identity()?;
 
         // v8: generate a FRESH PaymentId per prepare call. We can't reuse the
         // same PaymentId across retries because LDK keeps Retryable state for
@@ -7516,8 +7695,8 @@ impl LijNode {
         use lightning::sign::EntropySource;
         let payment_id_bytes = self.keys_manager.get_secure_random_bytes();
         let payment_id = lightning::ln::channelmanager::PaymentId(payment_id_bytes);
-        let dest_pubkey_hex = hex::encode(invoice.recover_payee_pub_key().serialize());
-        let invoice_amount_msat = invoice.amount_milli_satoshis()
+        let dest_pubkey_hex = pay.dest_pubkey_hex();
+        let invoice_amount_msat = pay.amount_msat()
             // B1 (S25): open invoices — the caller's override carries the
             // user amount; the match below then selects the same value.
             .or(override_amount_sat.map(|s| s.saturating_mul(1000)))
@@ -7536,23 +7715,11 @@ impl LijNode {
             }
         }
         let amount_sats = amount_msat / 1000;
-        let final_cltv_delta = invoice.min_final_cltv_expiry_delta() as u32;
+        let final_cltv_delta = pay.final_cltv_delta();
 
         // Build route_hints JSON from invoice's BOLT11 hint set (see v7 comments
-        // above for LDK→LND field mapping). Empty array = no hints.
-        let route_hints_json: Vec<serde_json::Value> = invoice.route_hints().iter().map(|hint| {
-            serde_json::json!({
-                "hop_hints": hint.0.iter().map(|hop| {
-                    serde_json::json!({
-                        "node_id": hex::encode(hop.src_node_id.serialize()),
-                        "chan_id": hop.short_channel_id.to_string(),
-                        "fee_base_msat": hop.fees.base_msat,
-                        "fee_proportional_millionths": hop.fees.proportional_millionths,
-                        "cltv_expiry_delta": hop.cltv_expiry_delta as u32,
-                    })
-                }).collect::<Vec<_>>(),
-            })
-        }).collect();
+        // above for LDK→LND field mapping). Empty array = no hints. (The building is in PayText::route_hints_json.)
+        let route_hints_json: Vec<serde_json::Value> = pay.route_hints_json();
 
         // v8: build ignored_pairs JSON. Adapter v0.13+ accepts this and passes
         // through to LND's QueryRoutes ignored_pairs field for retry-with-
@@ -7595,6 +7762,7 @@ impl LijNode {
             final_cltv_delta,
             amount_msat,
             dest_pubkey_hex,
+            offer: pay.offer().cloned(),
         })
     }
 
@@ -7663,6 +7831,18 @@ impl LijNode {
                 }],
                 route_params: None,
             };
+            // BOLT 12 Step 1: an offer's invoice — the hidden end goes on now (an invoice: nothing changes)
+            let mut route = route;
+            if let Err(why) = self.offer_hidden_end(&mut route, prep.offer.as_ref()) {
+                log::warn!("Phase10b v222: NOT SENT — the hidden end could not be put on: {}", why);
+                return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(crate::offers::refusal(&why)) });
+            }
+            // v413 (BOLT 12 Step 3): a payment on a STATIC invoice goes out by the library's twin for it — the same
+            // route, with this wallet's secret and the payer's request inside. Every other payment: the lines below,
+            // unchanged.
+            if let Some(held) = prep.offer.as_ref().and_then(|o| o.held.as_ref()) {
+                return self.send_held_route(cm, route.clone(), held, prep.payment_id);
+            }
             return match cm.send_payment_with_route(
                 route.clone(),   // 0.2: by value
                 prep.payment_hash,
@@ -7792,6 +7972,20 @@ impl LijNode {
             );
         }
 
+        // BOLT 12 Step 1: an offer's invoice — the hidden end goes on now, directly before the route is handed to the
+        // library (an invoice: nothing changes, `least_leaving_open` is None and the line below reads the route as before).
+        // What leaves the wallet over the least path is read BEFORE the hidden end, while every amount is on a hop.
+        let least_leaving_open: Option<u64> = prep.offer.as_ref()
+            .map(|_| route.paths.iter().map(|p| p.hops.iter().map(|h| h.fee_msat).sum::<u64>()).min().unwrap_or(prep.amount_msat));
+        if let Err(why) = self.offer_hidden_end(&mut route, prep.offer.as_ref()) {
+            log::warn!("Phase10b: NOT SENT — the hidden end could not be put on: {}", why);
+            return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(crate::offers::refusal(&why)) });
+        }
+
+        // v413 (BOLT 12 Step 3): a payment on a STATIC invoice goes out by the library's twin for it (see above).
+        if let Some(held) = prep.offer.as_ref().and_then(|o| o.held.as_ref()) {
+            return self.send_held_route(cm, route.clone(), held, prep.payment_id);
+        }
         // Clone recipient_onion since send_payment_with_route consumes it and
         // we want to keep prep usable for the retry caller's record-keeping.
         match cm.send_payment_with_route(
@@ -7807,7 +8001,7 @@ impl LijNode {
                 Ok(PaymentResult { success: true, preimage: None, fee_sats: None, fee_msat: None, error: None })
             }
             Err(e) => {
-                let msg = self.name_send_refusal(route.paths.iter().map(|p| p.hops.iter().map(|h| h.fee_msat).sum::<u64>()).min().unwrap_or(prep.amount_msat), format!("{:?}", e));   // v391
+                let msg = self.name_send_refusal(least_leaving_open.unwrap_or_else(|| route.paths.iter().map(|p| p.hops.iter().map(|h| h.fee_msat).sum::<u64>()).min().unwrap_or(prep.amount_msat)), format!("{:?}", e));   // v391
                 log::warn!("Phase10b: payment failed (synchronous): {}", msg);
                 Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(msg) })
             }
@@ -7836,12 +8030,11 @@ impl LijNode {
         use bitcoin::secp256k1::PublicKey;
         let cm = self.channel_manager.as_ref()
             .ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
-        let invoice = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>()
-            .map_err(|e| LijError::Payment(format!("Invalid invoice: {:?}", e)))?;
+        let pay = pay_text(bolt11)?;   // BOLT 12 Step 1: the one reading
         // B1 (S25): an open (zero-amount) invoice takes the user's typed
         // amount. The invoice amount always wins when present (v263
         // doctrine: a BOLT11 amount is not a suggestion).
-        let amount_msat = invoice.amount_milli_satoshis()
+        let amount_msat = pay.amount_msat()
             .or(user_amount_sat.map(|s| s.saturating_mul(1000)))
             .ok_or_else(|| LijError::Payment("Invoice has no amount \u{2014} enter one to pay this open invoice".into()))?;
         // v187 (S27, DP-approved): the S25 B1 containment is RETIRED. The
@@ -7889,16 +8082,16 @@ impl LijNode {
 
         // Split needed. The recipient must support MPP (basic_mpp feature bit in
         // the BOLT11 invoice) — otherwise we cannot legally split the payment.
-        let supports_mpp = invoice.features()
-            .map(|f| f.supports_basic_mpp())
-            .unwrap_or(false);
+        let supports_mpp = pay.supports_mpp();
         if !supports_mpp {
             log::warn!("MPP needed ({} msat > largest {} msat) but invoice lacks basic_mpp",
                 amount_msat, largest);
             return Ok(MppDecision::NoMppSupport);
         }
 
-        match self.mpp_plan(amount_msat) {
+        // BOLT 12 Step 1: the plan's total — the amount itself for an invoice; for an offer with the room each
+        // further shard's base fee needs (PayText::plan_total_msat)
+        match self.mpp_plan(pay.plan_total_msat(amount_msat, outbounds.len())?) {
             Ok(parts) => Ok(MppDecision::Multi(parts)),
             Err(e) => {
                 if format!("{}", e).contains("exceeds_total") {
@@ -8149,6 +8342,8 @@ impl LijNode {
         payment_hash: lightning::types::payment::PaymentHash,
         recipient_onion: lightning::ln::channelmanager::RecipientOnionFields,
         payment_id: lightning::ln::channelmanager::PaymentId,
+        // BOLT 12 Step 1: Some for a payment of an offer's invoice — the paths then get their hidden end below
+        offer: Option<&crate::offers::OfferPay>,
     ) -> LijResult<PaymentResult> {
         let cm = self.channel_manager.as_ref()
             .ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
@@ -8173,9 +8368,21 @@ impl LijNode {
                     error: Some(mpp_stop_words(&stops).to_string()) });
             }
         }
-        let route = Route { paths, route_params: None };
+        // v413 (BOLT 12 Step 3): a payment that is held at the provider is ONE payment over one path — never shards
+        if offer.map(|o| o.held.is_some()).unwrap_or(false) {
+            return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(crate::offers::refusal("held_needs_one_channel")) });
+        }
+        let mut route = Route { paths, route_params: None };
         log::info!("MPP send: {} shard(s), ~{} msat delivered total",
             route.paths.len(), total_msat);
+        // BOLT 12 Step 1: an offer's invoice — the hidden end goes on now, after every shard was held against its
+        // channel in the open form above (an invoice: nothing changes). Nothing has been handed to the library yet.
+        let least_leaving_open: Option<u64> = offer
+            .map(|_| route.paths.iter().map(|p| p.hops.iter().map(|h| h.fee_msat).sum::<u64>()).min().unwrap_or(0));
+        if let Err(why) = self.offer_hidden_end(&mut route, offer) {
+            log::warn!("MPP: NOT SENT — the hidden end could not be put on: {}", why);
+            return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(crate::offers::refusal(&why)) });
+        }
 
         match cm.send_payment_with_route(route.clone(), payment_hash, recipient_onion, payment_id) {
             Ok(_) => {
@@ -8184,7 +8391,7 @@ impl LijNode {
                 Ok(PaymentResult { success: true, preimage: None, fee_sats: None, fee_msat: None, error: None })
             }
             Err(e) => {
-                let msg = self.name_send_refusal(route.paths.iter().map(|p| p.hops.iter().map(|h| h.fee_msat).sum::<u64>()).min().unwrap_or(0), format!("{:?}", e));   // v391
+                let msg = self.name_send_refusal(least_leaving_open.unwrap_or_else(|| route.paths.iter().map(|p| p.hops.iter().map(|h| h.fee_msat).sum::<u64>()).min().unwrap_or(0)), format!("{:?}", e));   // v391
                 log::warn!("MPP: send failed (synchronous): {}", msg);
                 // v159: clear stale outbound-payment state. Safe even with a
                 // partially-sent shard (PartialFailure): LDK marks the payment
@@ -8207,33 +8414,18 @@ impl LijNode {
         bolt11: &str,
         may_refit: bool,
     ) -> LijResult<MppSend> {
-        let invoice = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>()
-            .map_err(|e| LijError::Payment(format!("Invalid invoice: {:?}", e)))?;
+        let pay = pay_text(bolt11)?;   // BOLT 12 Step 1: the one reading
         // v187 (S27, DP-approved): payment_parameters_from_invoice ERRORS on
         // amountless invoices, and the identity pair (hash + secret-only
         // onion) is all this call provided here — route_params was already
-        // discarded. Amount-ful invoices take the ORIGINAL call, byte-
-        // identical (prime directive: working MPP is untouchable);
-        // amountless constructs the same pair directly. Shard amounts and
-        // the delivered total never touched the invoice in this chain.
-        let (payment_hash, recipient_onion) = if invoice.amount_milli_satoshis().is_some() {
-            let (h, o, _route_params) =
-                payment_parameters_from_invoice(&invoice)
-                .map_err(|e| LijError::Payment(format!("Invoice params error: {:?}", e)))?;
-            (h, o)
-        } else {
-            use bitcoin::hashes::Hash as _;
-            (
-                lightning::types::payment::PaymentHash(invoice.payment_hash().to_byte_array()),
-                lightning::ln::channelmanager::RecipientOnionFields::secret_only(
-                    *invoice.payment_secret(),
-                ),
-            )
-        };
+        // discarded. Amount-ful invoices take the ORIGINAL call (now inside
+        // PayText::identity); amountless constructs the same pair directly.
+        // Shard amounts and the delivered total never touched the invoice in this chain.
+        let (payment_hash, recipient_onion) = pay.identity()?;
         use lightning::sign::EntropySource;
         let payment_id = lightning::ln::channelmanager::PaymentId(
             self.keys_manager.get_secure_random_bytes());
-        let final_cltv_delta = invoice.min_final_cltv_expiry_delta() as u32;
+        let final_cltv_delta = pay.final_cltv_delta();
 
         let mut paths: Vec<Path> = Vec::with_capacity(responses.len());
         for (resp, scid) in &responses {
@@ -8270,7 +8462,7 @@ impl LijNode {
         log::info!("MPP: assembled {} shard path(s); submitting as one payment", paths.len());
         // v160: hand the payment_id back so lib.rs can poll settlement —
         // submission alone is NOT success (review 1.1).
-        self.send_assembled_mpp(paths, payment_hash, recipient_onion, payment_id)
+        self.send_assembled_mpp(paths, payment_hash, recipient_onion, payment_id, pay.offer())
             .map(|r| MppSend::Sent(r, payment_id))
     }
 
@@ -8283,12 +8475,11 @@ impl LijNode {
         use bitcoin::secp256k1::PublicKey;
         let cm = self.channel_manager.as_ref()
             .ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
-        let invoice = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>()
-            .map_err(|e| LijError::Payment(format!("Invalid invoice: {:?}", e)))?;
-        let amount_msat = invoice.amount_milli_satoshis()
+        let pay = pay_text(bolt11)?;   // BOLT 12 Step 1: the one reading
+        let amount_msat = pay.amount_msat()
             .or(user_amount_sat.map(|s| s.saturating_mul(1000)))
             .ok_or_else(|| LijError::Payment("refit: the invoice has no amount".into()))?;
-        if !invoice.features().map(|f| f.supports_basic_mpp()).unwrap_or(false) {
+        if !pay.supports_mpp() {
             return Err(LijError::Payment("refit: the invoice does not allow a split payment".into()));
         }
         let lsp_pubkey_hex = self.active_lsp.as_ref()
@@ -8307,7 +8498,7 @@ impl LijNode {
                 if usable_sats == 0 { None } else { Some((scid, usable_sats)) }
             })
             .collect();
-        let total_sats = (amount_msat + 999) / 1000;
+        let total_sats = (pay.plan_total_msat(amount_msat, chans.len())? + 999) / 1000;   // BOLT 12 Step 1: as mpp_decision plans it
         let parts = mpp_refit_parts(receiver_parts_sats, &chans, total_sats).map_err(LijError::Payment)?;
         log::info!("MPP refit (v368): {} part(s) for {} sats — the provider's sizes {:?} over {} channel(s) of ours",
             parts.len(), total_sats, receiver_parts_sats, chans.len());
@@ -8320,11 +8511,11 @@ impl LijNode {
     /// split send asks this first — an internal payment needs no route from the provider.
     #[cfg(target_arch = "wasm32")]
     pub fn mpp_dest_is_lsp(&self, bolt11: &str) -> bool {
-        let invoice = match bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>() {
+        let pay = match pay_text(bolt11) {   // BOLT 12 Step 1: the one reading (an offer: the hidden route's first node)
             Ok(i) => i,
             Err(_) => return false,
         };
-        let dest_hex = hex::encode(invoice.recover_payee_pub_key().serialize());
+        let dest_hex = pay.dest_pubkey_hex();
         self.active_lsp.as_ref()
             .map(|a| a.info.pubkey.eq_ignore_ascii_case(&dest_hex))
             .unwrap_or(false)
@@ -8347,27 +8538,13 @@ impl LijNode {
         use bitcoin::secp256k1::PublicKey;
         let cm = self.channel_manager.as_ref()
             .ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
-        let invoice = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>()
-            .map_err(|e| LijError::Payment(format!("Invalid invoice: {:?}", e)))?;
+        let pay = pay_text(bolt11)?;   // BOLT 12 Step 1: the one reading
         // The identity pair, exactly as send_mpp_from_responses derives it.
-        let (payment_hash, recipient_onion) = if invoice.amount_milli_satoshis().is_some() {
-            let (h, o, _route_params) =
-                payment_parameters_from_invoice(&invoice)
-                .map_err(|e| LijError::Payment(format!("Invoice params error: {:?}", e)))?;
-            (h, o)
-        } else {
-            use bitcoin::hashes::Hash as _;
-            (
-                lightning::types::payment::PaymentHash(invoice.payment_hash().to_byte_array()),
-                lightning::ln::channelmanager::RecipientOnionFields::secret_only(
-                    *invoice.payment_secret(),
-                ),
-            )
-        };
+        let (payment_hash, recipient_onion) = pay.identity()?;
         use lightning::sign::EntropySource;
         let payment_id = lightning::ln::channelmanager::PaymentId(
             self.keys_manager.get_secure_random_bytes());
-        let final_cltv_delta = invoice.min_final_cltv_expiry_delta() as u32;
+        let final_cltv_delta = pay.final_cltv_delta();
 
         let lsp_pubkey_hex = self.active_lsp.as_ref()
             .map(|a| a.info.pubkey.clone())
@@ -8377,7 +8554,8 @@ impl LijNode {
             .map_err(|e| LijError::Payment(format!("LSP PublicKey: {:?}", e)))?;
 
         let planned: Vec<u64> = parts.iter().map(|p| p.part_msat).collect();
-        let amounts = mpp_internal_part_amounts(&planned, invoice.amount_milli_satoshis());
+        // BOLT 12 Step 1: an offer's shards are not trimmed here — the hidden end makes them exact (crate::offers::hide_ends)
+        let amounts = mpp_internal_part_amounts(&planned, if pay.offer().is_some() { None } else { pay.amount_msat() });
         let channels = cm.list_channels();
         let mut paths: Vec<Path> = Vec::with_capacity(parts.len());
         for (part, amount_msat) in parts.iter().zip(amounts.iter()) {
@@ -8405,7 +8583,7 @@ impl LijNode {
             });
         }
         log::info!("MPP internal: assembled {} one-hop shard path(s) to the provider; submitting as one payment", paths.len());
-        self.send_assembled_mpp(paths, payment_hash, recipient_onion, payment_id)
+        self.send_assembled_mpp(paths, payment_hash, recipient_onion, payment_id, pay.offer())
             .map(|r| (r, payment_id))
     }
 
@@ -8582,6 +8760,47 @@ impl LijNode {
     /// stale Retryable state from accumulating and lets us recycle the
     /// payment slot. Abandoning fires PaymentFailed for the id (which our
     /// event handler records, then the retry caller drains).
+    /// v413 (BOLT 12 Step 3, the paying side): A PAYMENT ON A STATIC INVOICE IS HANDED TO THE LIBRARY — over the route
+    /// this wallet built (its hidden end is on, with the hold's blocks), with the secret this wallet picked and the
+    /// payer's request inside (`lij_send_async_with_route`, the twin of `send_payment_with_route`). One try.
+    fn send_held_route(&self, cm: &LijChannelManager, route: Route, held: &crate::offers::HeldPay, payment_id: lightning::ln::channelmanager::PaymentId) -> LijResult<PaymentResult> {
+        match cm.lij_send_async_with_route(route, lightning::types::payment::PaymentPreimage(held.secret), &held.request, payment_id) {
+            Ok(hash) => {
+                log::info!("[offer] a payment on a static invoice is handed to the channel (hash={:?}, +{} blocks for the hold)", hash, held.hold_blocks);
+                self.pump_outbound();
+                Ok(PaymentResult { success: true, preimage: None, fee_sats: None, fee_msat: None, error: None })
+            }
+            Err(e) => {
+                let msg = format!("{:?}", e);
+                log::warn!("[offer] a payment on a static invoice was not sent (synchronous): {}", msg);
+                Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(msg) })
+            }
+        }
+    }
+
+    /// BOLT 12 STEP 1 (round 2, sections 4 and 5): THE HIDDEN END, put on directly before a route is handed to the
+    /// library. `offer` None — an invoice: the route is not touched and goes as it always went (no parameters).
+    /// Some — the paths are in the open form (each ends at the hidden route's first node with the amount it is
+    /// handed): every path gets the hidden route as its tail (crate::offers::hide_ends — exact amounts, the wallet's
+    /// added blocks), and the route gets its true parameters (crate::offers::route_parameters). A refusal is
+    /// `<code>: <words>`; nothing has been handed to the library.
+    pub(crate) fn offer_hidden_end(&self, route: &mut Route, offer: Option<&crate::offers::OfferPay>) -> Result<(), String> {
+        let of = match offer { Some(of) => of, None => return Ok(()) };
+        let cm = self.channel_manager.as_ref().ok_or_else(|| "bad_route: no channel manager".to_string())?;
+        let open_leaving = crate::offers::leaving_msat(&route.paths);
+        // v413 (Step 3): a payment on a STATIC invoice is held at this wallet's provider — the hold's blocks are added
+        // to the wallet's own (both go into the last open hop's delta and into what the payee is told, hide_ends).
+        // An invoice's payment: 0 more, as before. A held payment goes over ONE path.
+        let added_blocks = crate::offers::OFFER_EXCESS_BLOCKS.saturating_add(of.held.as_ref().map(|h| h.hold_blocks).unwrap_or(0));
+        if of.held.is_some() && route.paths.len() != 1 { return Err("bad_route: a payment that is held goes over one path".into()); }
+        crate::offers::hide_ends(&mut route.paths, &of.hidden, of.payee_msat, added_blocks)?;
+        route.route_params = Some(crate::offers::route_parameters(&of.hidden, of.payee_msat, cm.current_best_block().height)
+            .map_err(|c| format!("{c}: the onion has no room for this hidden route"))?);
+        log::info!("[offer] the hidden end is on: {} path(s), {} msat to the payee, {} msat leave the wallet ({} msat in the open form), {} hidden hop(s), +{} blocks",
+            route.paths.len(), of.payee_msat, crate::offers::leaving_msat(&route.paths), open_leaving, of.hidden.blinded_hops().len(), added_blocks);
+        Ok(())
+    }
+
     pub fn abandon_payment(&self, payment_id: lightning::ln::channelmanager::PaymentId) -> LijResult<()> {
         let cm = self.channel_manager.as_ref()
             .ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
@@ -8600,8 +8819,12 @@ impl LijNode {
     pub fn pending_payment_for_bolt11(&self, bolt11: &str) -> Option<String> {
         use lightning::ln::channelmanager::RecentPaymentDetails as RPD;
         let cm = self.channel_manager.as_ref()?;
-        let invoice = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>().ok()?;
-        let want: [u8; 32] = invoice.payment_hash().to_byte_array();
+        // BOLT 12 Step 1: the handle of an offer's invoice names its payment hash whether or not the invoice can
+        // still be paid (a payment on its way must be found after the invoice was marked paid or ran out)
+        let want: [u8; 32] = match crate::offers::handle_payment_hash(bolt11) {
+            Some(h) => h?,
+            None => bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>().ok()?.payment_hash().to_byte_array(),
+        };
         for p in cm.list_recent_payments() {
             if let RPD::Pending { payment_id, payment_hash, .. } = p {
                 if payment_hash.0 == want {
@@ -9027,6 +9250,782 @@ impl LijNode {
     pub fn black_start_identity_json(&self) -> LijResult<String> {
         let k = crate::black_start::BlackStartKeys::from_root(&self.root_key)?;
         Ok(format!("{{\"npub\":\"{}\",\"pubkey\":\"{}\"}}", k.npub_hex(), k.pubkey_hex()))
+    }
+
+    // ── v405, BOLT 12 STAGE 0 had its test calls here (arm the drop, make a test offer, ask an offer without paying),
+    //    each behind the test switch. v408 took the switch and the calls out; the Record stays (bolt12_stage0_log_json). ──
+
+    /// Stage 0: the record of onion messages out and in — `{"on", "out", "in", "lines": [{"at", "t"}]}`.
+    // ── BOLT 12 STEP 1 — the wallet pays an offer (docs/design/bolt12/step1-r2.md). PREPARED, NOT RELEASED. ──────────
+    // Behind the same switch as Stage 0 until DP rules otherwise (round 1's D2). The ask sends no payment; the payment
+    // of the invoice that comes back goes through the wallet's one send path (pay_text, offer_hidden_end).
+
+    /// What an offer says, for the line under the Send field. Needs no switch and asks nobody.
+    pub fn offer_facts_json(&self, text: &str) -> String {
+        serde_json::to_string(&crate::offers::read_offer(text, self.network, crate::storage::now_ms() / 1000)).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Ask an offer for its invoice. `typed_msat` is the amount the wallet's user typed, 0 for none (for an offer with
+    /// its own amount: none, or that amount for ONE). `typed_quantity`: how many, 0 for none — only an offer that
+    /// asks how many takes one. `typed_note`: a note for the payee, empty for none. Returns the request's id (hex).
+    /// A refusal is "offer:<code>" (crate::offers::refusal) — nothing was sent.
+    pub fn offer_ask(&self, text: &str, typed_msat: u64, typed_quantity: u64, typed_note: &str) -> LijResult<String> {
+        use lightning::sign::EntropySource;
+        let no = |code: &str| LijError::Payment(crate::offers::refusal(code));
+        let cm = self.channel_manager.as_ref().ok_or_else(|| LijError::Node("no channel manager".into()))?;
+        let facts = crate::offers::read_offer(text, self.network, crate::storage::now_ms() / 1000);
+        if !facts.payable { return Err(no(facts.why_not.unwrap_or("not_an_offer"))); }
+        let quantity = crate::offers::quantity_to_ask(&facts, typed_quantity).map_err(no)?;
+        let one_msat = crate::offers::amount_to_ask(facts.amount_msat, typed_msat).map_err(no)?;
+        // the whole amount the invoice must be for: an offer's own amount is for one; a typed amount is the whole
+        let amount_msat = match (facts.amount_msat, quantity) {
+            (Some(each), Some(q)) => each.checked_mul(q).ok_or_else(|| no("amount_above_maximum"))?,
+            _ => one_msat,
+        };
+        let note = crate::offers::note_to_ask(typed_note);
+        let offer = crate::offers::parse_offer(text).ok_or_else(|| no("not_an_offer"))?;
+        // a channel that can send, with a peer that takes onion messages
+        let usable = cm.list_usable_channels();
+        if usable.is_empty() { return Err(no("no_channel")); }
+        let onion = crate::offers_stage0::onion_peers();
+        if !usable.iter().any(|c| onion.contains(&c.counterparty.node_id)) { return Err(no("provider_no_onion_messages")); }
+        let id = lightning::ln::channelmanager::PaymentId(self.keys_manager.get_secure_random_bytes());
+        let params = lightning::ln::channelmanager::OptionalOfferPaymentParams { payer_note: note.clone(), ..Default::default() };
+        let asked_amount = if facts.amount_msat.is_some() { None } else { Some(amount_msat) };
+        match quantity {
+            Some(q) => cm.pay_for_offer_with_quantity(&offer, asked_amount, id, params, q),
+            None => cm.pay_for_offer(&offer, asked_amount, id, params),
+        }.map_err(|e| { log::warn!("[offer] the request could not be made: {e:?}"); no("request_failed") })?;
+        crate::offers::asks().asked(id.0, &facts, amount_msat, quantity, note.clone(), crate::storage::now_ms());
+        // v413 (Step 3, the paying side): the request the library just made is kept beside its record — a payment on a
+        // STATIC invoice carries it inside (read only; the library's own entry is not touched)
+        // `takes_static`: this wallet's provider holds payments for a closed payee (it serves lijox.offer_hold). Without
+        // that, a static invoice is not used and the invoice that follows it is — the payment goes as before v413.
+        if let Some(request) = cm.lij_invoice_request_of(id) { crate::offers::asks().set_request(&id.0, request, self.lijox_active_serves("lijox.offer_hold").is_some()); }
+        crate::offers_stage0::log().line(format!("Step 1: asked offer {}… for an invoice of {} msat{}{} (request {}…)",
+            &facts.id.clone().unwrap_or_default()[..12.min(facts.id.as_ref().map(|i| i.len()).unwrap_or(0))], amount_msat,
+            quantity.map(|q| format!(", quantity {q}")).unwrap_or_default(),
+            if note.is_some() { ", with a note" } else { "" }, &hex::encode(id.0)[..12]));
+        Ok(hex::encode(id.0))
+    }
+
+    /// BOLT 12 STEP 1, 1b (docs/design/bolt12/step1-r2.md, section 9): CAN THE OFFER'S FIRST NODE BE REACHED? LND passes
+    /// an onion message on only to a node it is connected to. `provider_answer_json` is the provider's
+    /// `lijox.onion_peers` answer when one was just fetched (it is kept — crate::offers_stage0::set_provider_peers);
+    /// None reads what was kept. The answer: `{"payable", "first_nodes":[hex], "known", "reached", "reached_node",
+    /// "connect_to"}` — `known` false: the provider has said nothing about its peers (an adapter before 0.149.0);
+    /// `connect_to`: the first node to ask the provider to connect to, when none is reached. The node reached is also
+    /// remembered as the one a route back should start at (when the provider has a channel with it). Asks nobody.
+    pub fn offer_reach_json(&self, text: &str, provider_answer_json: Option<&str>) -> String {
+        let facts = crate::offers::read_offer(text, self.network, crate::storage::now_ms() / 1000);
+        let firsts: Vec<bitcoin::secp256k1::PublicKey> = facts.first_nodes.iter()
+            .filter_map(|h| hex::decode(h).ok()).filter_map(|b| bitcoin::secp256k1::PublicKey::from_slice(&b).ok()).collect();
+        let fresh = provider_answer_json.map(|a| crate::offers_stage0::set_provider_peers(a).is_some()).unwrap_or(false);
+        let known = fresh || !crate::offers_stage0::provider_peers().is_empty();
+        let provider = self.active_lsp.as_ref()
+            .and_then(|a| hex::decode(&a.info.pubkey).ok())
+            .and_then(|b| bitcoin::secp256k1::PublicKey::from_slice(&b).ok());
+        // the provider itself as the first node needs no connection; else a node the provider says it is connected to
+        let reached = firsts.iter().find(|n| Some(**n) == provider).or_else(|| firsts.iter().find(|n| crate::offers_stage0::provider_reaches(n))).cloned();
+        crate::offers_stage0::prefer_reply_via(reached);
+        serde_json::json!({
+            "payable": facts.payable, "first_nodes": facts.first_nodes, "known": known,
+            "reached": reached.is_some(), "reached_node": reached.map(|n| n.to_string()),
+            "connect_to": if reached.is_none() { firsts.first().map(|n| n.to_string()) } else { None },
+        }).to_string()
+    }
+
+    /// Where a request stands, for the page. A request still marked "asked" that the library no longer holds as
+    /// waiting got no answer in the library's waiting time (one to two of its ticks — 60 to 120 seconds here).
+    pub fn offer_state_json(&self, id_hex: &str) -> String {
+        let id: [u8; 32] = match hex::decode(id_hex.trim()).ok().and_then(|b| b.try_into().ok()) { Some(i) => i, None => return serde_json::json!({ "state": "unknown" }).to_string() };
+        self.offer_static_settle();   // v413: a static invoice that has arrived is held against its request first
+        if let (Some(cm), Some(ask)) = (self.channel_manager.as_ref(), crate::offers::asks().get(&id)) {
+            if matches!(ask.state, crate::offers::AskState::Asked) {
+                let waiting = cm.list_recent_payments().iter().any(|p| matches!(p,
+                    lightning::ln::channelmanager::RecentPaymentDetails::AwaitingInvoice { payment_id } if payment_id.0 == id));
+                if !waiting { crate::offers::asks().no_answer(&id); }
+            }
+        }
+        crate::offers::asks().json(&id, crate::storage::now_ms())
+    }
+
+    // ── v409, BOLT 12 STEP 2a — THIS WALLET'S OWN OFFER, paid while the wallet is closed (docs/design/bolt12/
+    //    step2a-r3.md section 5; offers_recv.rs). The provider calls are the wasm face's (offer_recv_sync,
+    //    offer_recv_settle); everything here is the wallet's own state and its library. ─────────────────────────────
+
+    fn offer_recv_storage(&self) -> crate::storage::EncryptedKeys<&dyn LijStorage> {
+        crate::tier2_wallet::encrypted(&*self.storage, self.root_key.encryption_key())
+    }
+
+    fn offer_recv_provider(&self) -> Option<bitcoin::secp256k1::PublicKey> {
+        self.active_lsp.as_ref().and_then(|a| hex::decode(&a.info.pubkey).ok()).and_then(|b| bitcoin::secp256k1::PublicKey::from_slice(&b).ok())
+    }
+
+    /// Can this wallet have a code that is paid while it is closed? The provider's key (hex), or the ONE thing
+    /// missing: "no_provider", "no_channel", "provider_no_onion_messages", "provider_no_offers".
+    /// v411 (Step 2b, D15): A WALLET WITH NO CHANNEL CAN HAVE THE CODE where a payment on it may open one — its
+    /// provider's helper said it offers that, and the wallet user's switch is On (`RecvStore::jit_open`). Then
+    /// "no_channel" no longer stands in the way; everything else is asked as before.
+    pub fn offer_recv_check(&self) -> Result<String, &'static str> {
+        let cm = self.channel_manager.as_ref().ok_or("no_provider")?;
+        let provider = self.offer_recv_provider().ok_or("no_provider")?;
+        let (usable, any) = Self::offer_recv_channels(cm, &provider);
+        if !usable && (any || !self.offer_recv_jit_open()) { return Err("no_channel"); }
+        if !crate::offers_stage0::onion_peers().contains(&provider) { return Err("provider_no_onion_messages"); }
+        if self.lijox_active_serves("lijox.offer_put").is_none() { return Err("provider_no_offers"); }
+        Ok(provider.to_string())
+    }
+
+    /// v411: this wallet's channels with its provider — is one usable now, and is there one at all? A wallet that HAS
+    /// a channel which is not usable this instant (the connection is still coming up, or the channel is closing) is
+    /// not "a wallet with no channel": it waits for its channel as before, and its stock is not made without routes.
+    fn offer_recv_channels(cm: &LijChannelManager, provider: &bitcoin::secp256k1::PublicKey) -> (bool, bool) {
+        (cm.list_usable_channels().iter().any(|c| &c.counterparty.node_id == provider), cm.list_channels().iter().any(|c| &c.counterparty.node_id == provider))
+    }
+
+    /// v411: may a payment on this wallet's code open a new channel (the provider's helper offers it and the wallet
+    /// user's switch is On)? False when the records cannot be read.
+    fn offer_recv_jit_open(&self) -> bool {
+        crate::offers_recv::load(&self.offer_recv_storage()).map(|s| s.jit_open()).unwrap_or(false)
+    }
+
+    /// v411: IS THE ONE THING MISSING FOR THIS WALLET'S CODE A CHANNEL — a provider that passes onion messages and
+    /// serves the calls, and no channel with it at all? Then (and only then) the page's sync asks the provider's
+    /// helper whether a payment on a code may open a channel (`offer_recv_note_helper`), though the wallet cannot
+    /// have the code yet.
+    pub fn offer_recv_lacks_only_a_channel(&self) -> bool {
+        let (Some(cm), Some(provider)) = (self.channel_manager.as_ref(), self.offer_recv_provider()) else { return false };
+        !Self::offer_recv_channels(cm, &provider).1
+            && crate::offers_stage0::onion_peers().contains(&provider)
+            && self.lijox_active_serves("lijox.offer_put").is_some()
+    }
+
+    /// What the stock is made from NOW: the usable channels with the provider and its forwarding figures for them.
+    fn offer_recv_made_from_now(&self, provider: &bitcoin::secp256k1::PublicKey) -> String {
+        let chans: Vec<(u64, u32, u32, u16)> = self.channel_manager.as_ref().map(|cm| cm.list_usable_channels().iter()
+            .filter(|c| &c.counterparty.node_id == provider)
+            .filter_map(|c| { let f = c.counterparty.forwarding_info.as_ref()?; Some((c.get_inbound_payment_scid()?, f.fee_base_msat, f.fee_proportional_millionths, f.cltv_expiry_delta)) })
+            .collect()).unwrap_or_default();
+        crate::offers_recv::made_from(&provider.to_string(), &chans)
+    }
+
+    /// Where this wallet's own offer stands, for the page and for the sync:
+    /// `{"can","why","provider","offer","number","next_index","stock_is_current","waiting"}`. `offer` is "" until one
+    /// is made for the provider in use; `stock_is_current` false means the stock at the helper is to be made again.
+    pub fn offer_recv_state_json(&self) -> String {
+        let s = crate::offers_recv::load(&self.offer_recv_storage()).unwrap_or_default();
+        let check = self.offer_recv_check();
+        let provider = check.clone().unwrap_or_default();
+        let mine = !provider.is_empty() && self.offer_recv_is_mine(&s, &provider);
+        let now = self.offer_recv_provider().map(|p| self.offer_recv_made_from_now(&p)).unwrap_or_default();
+        serde_json::json!({
+            "can": check.is_ok(), "why": check.err(), "provider": provider,
+            "offer": if mine { s.offer.clone() } else { String::new() }, "number": s.number, "next_index": s.next_index,
+            "stock_is_current": mine && !s.made_from.is_empty() && s.made_from == now, "waiting": s.waiting.len(),
+            "codes": mine && s.codes,   // v410: this provider's helper answers a code for an amount and a memo
+            // v411 (Step 2b): `jit` — this provider opens a new channel for a payment on a code; `jit_on` — the wallet
+            // user's switch; `fee_limit_sats` — their limit for the opening fee; `has_channel` — a usable channel with
+            // the provider; `lacks_only_a_channel` — the page's sync may ask the helper for its word
+            "jit": s.jit, "jit_on": !s.jit_off, "fee_limit_sats": s.fee_limit_msat() / 1000,
+            // v412 (Step 3): `async` — this provider takes a static invoice; `static_made_at` — when this wallet's
+            // was last handed over (0: never)
+            "async": mine && s.async_offered, "static_made_at": s.static_made_at,
+            "has_channel": self.channel_manager.as_ref().zip(self.offer_recv_provider()).map(|(cm, p)| cm.list_usable_channels().iter().any(|c| c.counterparty.node_id == p)).unwrap_or(false),
+            "lacks_only_a_channel": self.offer_recv_lacks_only_a_channel(),
+        }).to_string()
+    }
+
+    /// v410: what the provider's helper said at a sync — does it answer a code for an amount and a memo?
+    pub fn offer_recv_note_codes(&self, codes: bool) {
+        let st = self.offer_recv_storage();
+        if let Ok(mut s) = crate::offers_recv::load(&st) { if s.codes != codes { s.codes = codes; let _ = crate::offers_recv::save(&st, &s); } }
+    }
+
+    /// v411: WHAT THE PROVIDER'S HELPER SAID AT A SYNC, kept in one write: `codes` (v410); `jit` — a payment on a code
+    /// may open a new channel at this provider; `helper_next` — the next entry number it holds for this wallet (0 for
+    /// none). The number is kept when it is above the wallet's own: a wallet restored from its words then knows which
+    /// entry numbers a plain payment's hash can be among. From here on the helper has said its part for this start.
+    pub fn offer_recv_note_helper(&self, codes: bool, jit: bool, helper_next: u64) {
+        let st = self.offer_recv_storage();
+        if let Ok(mut s) = crate::offers_recv::load(&st) {
+            let next = if helper_next > s.next_index { helper_next } else { s.next_index };
+            if s.codes != codes || s.jit != jit || s.next_index != next {
+                if s.jit != jit { crate::offers_stage0::log().line(format!("Step 2b: this wallet's provider {} a new channel for a payment on a multiple use invoice", if jit { "opens" } else { "does not open" })); }
+                s.codes = codes; s.jit = jit; s.next_index = next;
+                if let Err(e) = crate::offers_recv::save(&st, &s) { log::error!("[offer-recv] the helper's word could not be written: {e}"); }
+            }
+            crate::offers_recv::set_helper_said(true);
+        }
+    }
+
+    /// v411 (D12, step2b-r2.md the page): THE WALLET USER'S SWITCH "A payment to my multiple use invoice may open a
+    /// new channel" and their limit for the opening fee, in sats (0 keeps the limit as it is). Kept in the wallet's
+    /// records; the page's next sync hands them to the provider's helper. Returns the state.
+    pub fn offer_recv_set_jit(&self, on: bool, fee_limit_sats: u64) -> LijResult<String> {
+        let st = self.offer_recv_storage();
+        let mut s = crate::offers_recv::load(&st)?;
+        let limit = if fee_limit_sats == 0 { s.fee_limit_sats } else { fee_limit_sats.min(1_000_000) };
+        if s.jit_off == on || s.fee_limit_sats != limit {
+            s.jit_off = !on; s.fee_limit_sats = limit;
+            crate::offers_recv::save(&st, &s)?;
+            crate::offers_stage0::log().line(format!("Step 2b: the wallet user's switch is {} — a new channel's opening fee may take at most {} sats out of a payment", if on { "On" } else { "Off" }, s.fee_limit_msat() / 1000));
+        }
+        Ok(self.offer_recv_state_json())
+    }
+
+    /// v412 (BOLT 12 Step 3): what the provider's helper said at a sync — does it take a static invoice?
+    pub fn offer_recv_note_async(&self, offered: bool) {
+        let st = self.offer_recv_storage();
+        if let Ok(mut s) = crate::offers_recv::load(&st) {
+            if s.async_offered != offered {
+                s.async_offered = offered;
+                if let Err(e) = crate::offers_recv::save(&st, &s) { log::error!("[offer-recv] the provider's word on static invoices could not be written: {e}"); }
+            }
+        }
+    }
+
+    /// v412: the channel nodes the static invoice's message routes go through, and what it is made from now.
+    fn offer_recv_static_vias(&self, provider: &bitcoin::secp256k1::PublicKey) -> Vec<bitcoin::secp256k1::PublicKey> {
+        let me = self.channel_manager.as_ref().map(|cm| cm.get_our_node_id());
+        crate::offers_stage0::provider_peers().iter().filter(|p| p.channel && &p.node != provider && Some(p.node) != me).map(|p| p.node).take(crate::offers_recv::ROUTES_FOR_ASK - 1).collect()
+    }
+    fn offer_recv_static_made_from_now(&self, provider: &bitcoin::secp256k1::PublicKey) -> String {
+        crate::offers_recv::static_made_from(&self.offer_recv_made_from_now(provider), &self.offer_recv_static_vias(provider))
+    }
+
+    /// v412: is a new static invoice due? Only for a wallet that has its offer and a usable channel with the provider
+    /// in use. `helper_until`: the end of the one the helper holds (0: none).
+    pub fn offer_recv_static_due(&self, helper_until: u64) -> bool {
+        let Ok(provider_hex) = self.offer_recv_check() else { return false };
+        let Some(provider) = self.offer_recv_provider() else { return false };
+        let Ok(s) = crate::offers_recv::load(&self.offer_recv_storage()) else { return false };
+        if !self.offer_recv_is_mine(&s, &provider_hex) { return false; }
+        if !self.channel_manager.as_ref().map(|cm| cm.list_usable_channels().iter().any(|c| c.counterparty.node_id == provider)).unwrap_or(false) { return false; }
+        crate::offers_recv::static_due(&s, &self.offer_recv_static_made_from_now(&provider), helper_until, current_time_secs())
+    }
+
+    /// v412 (BOLT 12 Step 3 — docs/design/bolt12/step3-r3.md section 2, step3-r5.md): THIS WALLET'S STATIC INVOICE for
+    /// its first code, made ahead of time and SIGNED WITH THE CODE'S OWN KEY (way 2). Its hidden payment routes are
+    /// the library's for an async payment, with 144 blocks stated for the last hop as the stock's routes state; its
+    /// routes for "a payment is waiting" end AT THE PROVIDER (`[provider]`, and `[channel node → provider]`), and
+    /// `path_keys` are the keys those routes arrive with there. Good for 30 days. Returns
+    /// `{"static_invoice","path_keys","until","made_from"}` — for lijox.offer_static; nothing is kept here until the
+    /// helper took it (`offer_recv_static_handed`).
+    pub fn offer_recv_static(&self) -> LijResult<String> {
+        use bitcoin::hashes::Hash as _;
+        use lightning::util::ser::Writeable;
+        let no = |w: &str| LijError::Node(format!("offer_recv: {w}"));
+        let provider_hex = self.offer_recv_check().map_err(no)?;
+        let provider = self.offer_recv_provider().ok_or_else(|| no("no_provider"))?;
+        let cm = self.channel_manager.as_ref().ok_or_else(|| no("no_provider"))?;
+        let s = crate::offers_recv::load(&self.offer_recv_storage())?;
+        if !self.offer_recv_is_mine(&s, &provider_hex) { return Err(no("no_offer")); }
+        if !cm.list_usable_channels().iter().any(|c| c.counterparty.node_id == provider) { return Err(no("no_channel")); }
+        let offer = crate::offers::parse_offer(&s.offer).ok_or_else(|| no("no_offer"))?;
+        let (secret, signing) = self.offer_recv_signing(s.number);
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let keys = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &secret);
+        let path_id = bitcoin::hashes::sha256::Hash::hash(&signing.serialize()).to_byte_array();
+        let vias = self.offer_recv_static_vias(&provider);
+        let secrets: Vec<bitcoin::secp256k1::SecretKey> = (0..=vias.len() as u32).map(|r| self.root_key.offer_key(s.number, crate::offers_recv::STATIC_ROUTE_WHAT + r)).collect();
+        let routes = crate::offers_recv::waiting_routes(provider, &vias, &path_id[..16], &secrets).map_err(|e| no(&e))?;
+        let nonce = lightning::offers::nonce::Nonce::from_entropy_source(&*self.keys_manager);
+        let mut payment_routes = cm.lij_async_payment_paths(nonce, crate::offers_recv::STATIC_LIFE_SECS).map_err(|_| no("no_route"))?;
+        if payment_routes.is_empty() { return Err(no("no_route")); }
+        let more = crate::offers_recv::FINAL_BLOCKS.saturating_sub(lightning::ln::channelmanager::MIN_FINAL_CLTV_EXPIRY_DELTA);
+        for r in payment_routes.iter_mut() { r.payinfo.cltv_expiry_delta = r.payinfo.cltv_expiry_delta.saturating_add(more); }
+        let now = current_time_secs();
+        let invoice = lightning::offers::static_invoice::StaticInvoiceBuilder::lij_for_offer_with_keys(
+            &offer, payment_routes, routes.iter().map(|(r, _)| r.clone()).collect(), core::time::Duration::from_secs(now), keys,
+        ).map_err(|e| no(&format!("the static invoice could not be built: {e:?}")))?
+            .relative_expiry(crate::offers_recv::STATIC_LIFE_SECS)
+            .build_and_sign(&secp).map_err(|e| no(&format!("the static invoice could not be signed: {e:?}")))?;
+        let bytes = invoice.encode();
+        crate::offers_stage0::log().line(format!("Step 3: this wallet's static invoice is made — {} bytes, {} route(s) for \"a payment is waiting\", good for 30 days, signed by {}…", bytes.len(), routes.len(), crate::offers_stage0::short(&signing)));
+        Ok(serde_json::json!({
+            "static_invoice": hex::encode(bytes),
+            "path_keys": routes.iter().map(|(_, k)| hex::encode(k.serialize())).collect::<Vec<_>>(),
+            "until": now + crate::offers_recv::STATIC_LIFE_SECS as u64,
+            "made_from": self.offer_recv_static_made_from_now(&provider),
+        }).to_string())
+    }
+
+    /// v412: the helper took the static invoice made from `made_from` — noted NOW, so a call that failed leaves it due.
+    pub fn offer_recv_static_handed(&self, made_from: &str) {
+        let st = self.offer_recv_storage();
+        if let Ok(mut s) = crate::offers_recv::load(&st) {
+            s.static_made_from = made_from.to_string(); s.static_made_at = current_time_secs();
+            if let Err(e) = crate::offers_recv::save(&st, &s) { log::error!("[offer-recv] the static invoice's note could not be written: {e}"); }
+        }
+    }
+
+    /// v411: what the provider's helper is to hold of the wallet user's choice — `{"jit_on","fee_limit_msat"}`.
+    pub fn offer_recv_settings_json(&self) -> String {
+        let s = crate::offers_recv::load(&self.offer_recv_storage()).unwrap_or_default();
+        serde_json::json!({ "jit_on": !s.jit_off, "fee_limit_msat": s.fee_limit_msat() }).to_string()
+    }
+
+    /// v410 (docs/design/bolt12/step2a-r6.md, DP 2026-12-09 "D16 Agreed … D18 Agreed"): THIS WALLET'S CODE FOR AN
+    /// AMOUNT AND A MEMO. Made from the wallet's first code — its signing key, its routes for the ask — with the
+    /// amount fixed and the memo as the description, and the check value its provider's helper answers it by.
+    /// Nothing is asked of anyone and nothing is kept: the same amount and memo give the same code. Both empty: the
+    /// first code itself. An amount and no memo: the words a single use invoice gets.
+    /// `no_offer`: the wallet has no first code for this provider yet (the page makes that first).
+    pub fn offer_recv_code(&self, amount_msat: u64, description: &str) -> LijResult<String> {
+        let no = |w: &str| LijError::Node(format!("offer_recv: {w}"));
+        let provider_hex = self.offer_recv_check().map_err(no)?;
+        let s = crate::offers_recv::load(&self.offer_recv_storage())?;
+        if !self.offer_recv_is_mine(&s, &provider_hex) { return Err(no("no_offer")); }
+        let d = description.trim();
+        if amount_msat == 0 && d.is_empty() { return Ok(s.offer.clone()); }
+        let first = crate::offers::parse_offer(&s.offer).ok_or_else(|| no("no_offer"))?;
+        let (secret, _) = self.offer_recv_signing(s.number);
+        let d = if d.is_empty() { crate::offers_recv::CODE_NO_MEMO } else { d };
+        crate::offers_recv::build_code(&secret, &first, amount_msat, d, self.network).map(|o| o.to_string()).map_err(|e| no(&e))
+    }
+
+    /// v410 (F2): is this code one THIS wallet made — its first code, or one for an amount? Its signing key is one
+    /// this wallet derives (numbers 0 to 7). A wallet does not pay itself.
+    pub fn offer_is_mine(&self, text: &str) -> bool {
+        let Some(offer) = crate::offers::parse_offer(text) else { return false };
+        let Some(issuer) = offer.issuer_signing_pubkey() else { return false };
+        (0u32..8).any(|n| self.offer_recv_signing(n).1 == issuer)
+    }
+
+    /// Is the kept offer THIS wallet's, for this provider? Its text must be there, be kept for `provider_hex`, and be
+    /// signed by the key this wallet derives for its number — records left in this browser by ANOTHER wallet (other
+    /// words) never count, whatever they hold.
+    fn offer_recv_is_mine(&self, s: &crate::offers_recv::RecvStore, provider_hex: &str) -> bool {
+        !s.offer.is_empty() && s.provider.eq_ignore_ascii_case(provider_hex)
+            && crate::offers::parse_offer(&s.offer).and_then(|o| o.issuer_signing_pubkey()) == Some(self.offer_recv_signing(s.number).1)
+    }
+
+    /// The key that signs invoices for this wallet's offer number `number`, as the helper needs it (hex).
+    fn offer_recv_signing(&self, number: u32) -> (bitcoin::secp256k1::SecretKey, bitcoin::secp256k1::PublicKey) {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let k = self.root_key.offer_key(number, 0);
+        (k, bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &k))
+    }
+
+    /// THE OFFER of this wallet for the provider in use, made and kept: its signing key is derived for it (no node's
+    /// key); no amount, no description; the routes for the ask end AT THE PROVIDER in the form its LND reads
+    /// (BlindedMessagePath::lij_ending_at) — `[provider]`, and `[channel node → provider]` for the first channel node
+    /// in the provider's last `lijox.onion_peers` answer. Returns `{"offer","secret","routes"}`; `secret` is the offer's
+    /// private signing key, for the provider's offers helper (lijox.offer_put).
+    pub fn offer_recv_make(&self) -> LijResult<String> {
+        use bitcoin::hashes::Hash as _;
+        let no = |w: &str| LijError::Node(format!("offer_recv: {w}"));
+        let provider_hex = self.offer_recv_check().map_err(no)?;
+        let provider = self.offer_recv_provider().ok_or_else(|| no("no_provider"))?;
+        let cm = self.channel_manager.as_ref().ok_or_else(|| no("no_provider"))?;
+        let st = self.offer_recv_storage();
+        let mut s = crate::offers_recv::load(&st)?;
+        let (secret, signing) = self.offer_recv_signing(s.number);
+        let path_id = bitcoin::hashes::sha256::Hash::hash(&signing.serialize()).to_byte_array();
+        let me = cm.get_our_node_id();
+        let vias: Vec<bitcoin::secp256k1::PublicKey> = crate::offers_stage0::provider_peers().iter().filter(|p| p.channel && p.node != provider && p.node != me).map(|p| p.node).take(crate::offers_recv::ROUTES_FOR_ASK - 1).collect();
+        let secrets: Vec<bitcoin::secp256k1::SecretKey> = (0..=vias.len() as u32).map(|r| self.root_key.offer_key(s.number, 1 + r)).collect();
+        let n_routes = 1 + vias.len();
+        let offer = crate::offers_recv::build_offer(signing, provider, &vias, &path_id[..16], &secrets, self.network).map_err(|e| no(&e))?.to_string();
+        if s.offer != offer || !s.provider.eq_ignore_ascii_case(&provider_hex) { s.made_from = String::new(); }   // another offer: its stock is yet to be handed
+        s.provider = provider_hex; s.offer = offer.clone();
+        crate::offers_recv::save(&st, &s)?;
+        crate::offers_stage0::log().line(format!("Step 2a: this wallet's offer is made — {} letters, {} route(s) for the ask, signed by {}…", offer.len(), n_routes, crate::offers_stage0::short(&signing)));
+        Ok(serde_json::json!({ "offer": offer, "secret": hex::encode(secret.secret_bytes()), "routes": n_routes }).to_string())
+    }
+
+    /// A RESTORED WALLET: the helper handed back the text of the offer it holds for this wallet. It is kept as this
+    /// wallet's offer only when its signing key IS one this wallet derives (numbers 0 to 7) — then true.
+    pub fn offer_recv_adopt(&self, offer_text: &str) -> bool {
+        let Ok(provider_hex) = self.offer_recv_check() else { return false };
+        let Some(offer) = crate::offers::parse_offer(offer_text) else { return false };
+        let Some(issuer) = offer.issuer_signing_pubkey() else { return false };
+        let Some(number) = (0u32..8).find(|n| self.offer_recv_signing(*n).1 == issuer) else { return false };
+        let st = self.offer_recv_storage();
+        let Ok(mut s) = crate::offers_recv::load(&st) else { return false };
+        s.number = number; s.provider = provider_hex; s.offer = offer_text.trim().to_string(); s.made_from = String::new();
+        if crate::offers_recv::save(&st, &s).is_err() { return false; }
+        crate::offers_stage0::log().line(format!("Step 2a: this wallet's offer (number {number}) was read back from the provider's helper"));
+        true
+    }
+
+    /// ENTRIES FOR THE STOCK, made ahead of time: for each, a number never used before → its derived payment secret →
+    /// its hash → this wallet's own record for the hash (any amount, 30 days) → the hidden payment routes
+    /// `[provider → wallet]` with the entry's number in their own data. `helper_next`: the helper's kept number for
+    /// this wallet (0 for none). Returns `{"entries":[{"hash","index","routes":[{"route","fee_base_msat","fee_ppm",
+    /// "cltv_expiry_delta","htlc_minimum_msat","htlc_maximum_msat"}],"last_block","payment_secret"}]}`. No secret
+    /// that takes a payment is in it.
+    /// v411 (Step 2b): (1) each entry carries `payment_secret` — THE PAYMENT ADDRESS VALUE the library gave for its
+    /// hash. It is what a sender puts in a payment so that this wallet's library accepts it; it does not take a
+    /// payment (that needs the entry's derived secret, which stays here). The provider's own payment for a new
+    /// channel carries it, as a single use new-channel invoice's is registered with the provider today. (2) A WALLET
+    /// WITH NO CHANNEL hands entries with NO route (D15): they can only be paid by a new channel. (3) THE ROUTES STATE
+    /// 144 BLOCKS FOR THE LAST HOP in place of the library's 42 (`offers_recv::FINAL_BLOCKS`): the figure beside the
+    /// route is raised, nothing in the route's hidden part is changed.
+    pub fn offer_recv_prepare(&self, count: u32, helper_next: u64) -> LijResult<String> {
+        use bitcoin::hashes::Hash as _;
+        use lightning::util::ser::Writeable;
+        let no = |w: &str| LijError::Node(format!("offer_recv: {w}"));
+        let provider_hex = self.offer_recv_check().map_err(no)?;
+        let provider = self.offer_recv_provider().ok_or_else(|| no("no_provider"))?;
+        let cm = self.channel_manager.as_ref().ok_or_else(|| no("no_provider"))?;
+        let st = self.offer_recv_storage();
+        let mut s = crate::offers_recv::load(&st)?;
+        if !self.offer_recv_is_mine(&s, &provider_hex) { return Err(no("no_offer")); }
+        let offer = crate::offers::parse_offer(&s.offer).ok_or_else(|| no("no_offer"))?;
+        let stand_in = offer.issuer_signing_pubkey().ok_or_else(|| no("no_offer"))?;
+        let has_channel = cm.list_usable_channels().iter().any(|c| c.counterparty.node_id == provider);   // v411: none → entries with no route (the check above let it through only where a payment may open one)
+        let mut next = crate::offers_recv::next_index(s.next_index, helper_next, current_time_secs());
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for _ in 0..count.clamp(1, crate::offers_recv::STOCK) {
+            let index = next;
+            next = next.checked_add(1).ok_or_else(|| no("the entry numbers are used up"))?;
+            let pre = self.root_key.offer_preimage(index);
+            let hash = lightning::types::payment::PaymentHash(bitcoin::hashes::sha256::Hash::hash(&pre).to_byte_array());
+            let secret = cm.create_inbound_payment_for_hash(hash, None, crate::offers_recv::ENTRY_LIFE_SECS, None)
+                .map_err(|()| LijError::Invoice("create_inbound_payment_for_hash failed".into()))?;
+            let context = lightning::blinded_path::payment::PaymentContext::Bolt12Offer(lightning::blinded_path::payment::Bolt12OfferContext {
+                offer_id: offer.id(),
+                invoice_request: lightning::offers::invoice_request::InvoiceRequestFields {
+                    payer_signing_pubkey: stand_in, quantity: None, human_readable_name: None,
+                    payer_note_truncated: Some(lightning::types::string::UntrustedString(crate::offers_recv::entry_tag(index))),
+                },
+            });
+            // v411: a wallet with no usable channel with its provider has no route to make (the library makes none
+            // for it); its entries carry the hash and the payment address value alone, and their last block is the
+            // library's own arithmetic for an entry's life (flow.rs lij_create_blinded_payment_paths)
+            let (paths, last_block) = if has_channel {
+                cm.lij_payment_paths_for_hash(None, secret, context, crate::offers_recv::ENTRY_LIFE_SECS)
+                    .map_err(|()| no("no hidden payment route could be made"))?
+            } else {
+                (Vec::new(), (crate::offers_recv::ENTRY_LIFE_SECS / (9 * 60)).max(14 * 24 * 6).saturating_add(3).saturating_add(cm.current_best_block().height))
+            };
+            // only a route whose first node is the provider: when no channel qualifies the library makes a route that
+            // starts at this wallet itself, which nobody can pay
+            let routes: Vec<serde_json::Value> = paths.iter().filter_map(|p| {
+                let first = match p.introduction_node() { lightning::blinded_path::IntroductionNode::NodeId(pk) if *pk == provider => *pk, _ => return None };
+                let bare = lightning::blinded_path::message::BlindedMessagePath::from_blinded_path(first, p.blinding_point(), p.blinded_hops().to_vec());
+                Some(serde_json::json!({
+                    "route": hex::encode(bare.encode()), "fee_base_msat": p.payinfo.fee_base_msat, "fee_ppm": p.payinfo.fee_proportional_millionths,
+                    // v411: the library states its least for the last hop (42); this wallet states FINAL_BLOCKS (144)
+                    "cltv_expiry_delta": p.payinfo.cltv_expiry_delta.saturating_add(crate::offers_recv::FINAL_BLOCKS.saturating_sub(lightning::ln::channelmanager::MIN_FINAL_CLTV_EXPIRY_DELTA)),
+                    "htlc_minimum_msat": p.payinfo.htlc_minimum_msat,
+                    "htlc_maximum_msat": p.payinfo.htlc_maximum_msat.min((1u64 << 53) - 1),   // the helper reads JSON numbers: never above what one holds exactly
+                }))
+            }).take(3).collect();
+            if routes.is_empty() && has_channel { return Err(no("no hidden payment route through the provider could be made")); }
+            out.push(serde_json::json!({ "hash": hex::encode(hash.0), "index": index, "routes": routes, "last_block": last_block, "payment_secret": hex::encode(secret.0) }));
+        }
+        s.next_index = next;   // written before the entries leave: a number is handed at most once, even when the call that carries it fails
+        crate::offers_recv::save(&st, &s)?;
+        crate::offers_stage0::log().line(format!("Step 2a: {} entries made for the stock (numbers {} to {}){}", out.len(), next - out.len() as u64, next - 1, if has_channel { "" } else { " — no channel yet: they carry no route and are paid by a new channel" }));
+        Ok(serde_json::json!({ "entries": out }).to_string())
+    }
+
+    /// The helper took a whole stock (a new offer's, or one made again): what it was made from is noted NOW — not when
+    /// the entries were made, so a call that failed leaves the stock marked as still to be made again.
+    pub fn offer_recv_stock_handed(&self) {
+        let Some(provider) = self.offer_recv_provider() else { return };
+        let st = self.offer_recv_storage();
+        if let Ok(mut s) = crate::offers_recv::load(&st) {
+            s.made_from = self.offer_recv_made_from_now(&provider);
+            if let Err(e) = crate::offers_recv::save(&st, &s) { log::error!("[offer-recv] the stock's note could not be written: {e}"); }
+        }
+    }
+
+    /// D8: the provider's helper REFUSED the request `id_hex` in words (no room, too many asks, nothing in stock). The
+    /// words are kept for the page as a refusal that came by onion message is.
+    pub fn offer_ask_inside_refused(&self, id_hex: &str, words: &str) {
+        let Some(id) = hex::decode(id_hex.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return };
+        crate::offers::inside_asks().lock().unwrap().remove(&id);
+        crate::offers::asks().refused(&id, words);
+        crate::offers_stage0::log().line(format!("Step 2a: the provider refused request {}… inside the connection: \"{}\"", &hex::encode(id)[..12], crate::offers::plain_words(words)));
+    }
+
+    /// The event pass: a payment arrived on entry `index` of this wallet's own stock. It waits for its amount check.
+    fn offer_recv_note_waiting(&self, hash_hex: &str, amount_msat: u64, index: u64) {
+        let st = self.offer_recv_storage();
+        crate::offers_recv::set_waits(true);
+        match crate::offers_recv::load(&st) {
+            Ok(mut s) => {
+                if s.note_waiting(hash_hex, amount_msat, index, current_time_secs()) {
+                    if let Err(e) = crate::offers_recv::save(&st, &s) { log::error!("[offer-recv] a waiting payment could not be written: {e}"); }
+                    crate::offers_stage0::log().line(format!("Step 2a: a Lightning payment arrived on this wallet's offer — {} msat, entry {} (payment hash {}…); it waits for its amount check", amount_msat, index, &hash_hex[..12.min(hash_hex.len())]));
+                }
+            }
+            Err(e) => log::error!("[offer-recv] the records could not be read for a waiting payment: {e}"),
+        }
+    }
+
+    /// v411 (Step 2b) — IS THE HASH OF A PLAIN PAYMENT ONE OF THIS WALLET'S ENTRIES? Such a payment is the provider's
+    /// own, sent over a channel it has just opened for a payment on this wallet's code; it carries no route data, so
+    /// the entry's number does not come with it.
+    ///   Some(Some(n))  it is entry n: the hash of the secret derived for n, found among the wallet's last 512 numbers;
+    ///   Some(None)     it cannot be said yet — the wallet has no entry number of its own (restored from its words) and
+    ///                  its provider's helper, which serves the calls, has not said since this start what it holds;
+    ///   None           it is not an entry's hash.
+    /// A wallet whose provider does not serve the calls, or that has made no code and whose helper holds none, gets
+    /// None after one read of its records and derives nothing.
+    fn offer_recv_plain_search(&self, hash_hex: &str) -> Option<Option<u64>> {
+        use bitcoin::hashes::Hash as _;
+        let mut hash = [0u8; 32];
+        hex::decode_to_slice(hash_hex, &mut hash).ok()?;
+        let s = crate::offers_recv::load(&self.offer_recv_storage()).ok()?;
+        let (from, to) = s.search_range();
+        if from == to {
+            return if !crate::offers_recv::helper_said() && self.lijox_active_serves("lijox.offer_put").is_some() { Some(None) } else { None };
+        }
+        (from..to).rev().find(|n| bitcoin::hashes::sha256::Hash::hash(&self.root_key.offer_preimage(*n)).to_byte_array() == hash).map(Some)
+    }
+
+    /// v411: the event pass — the provider's own plain payment arrived on one of this wallet's entries (`index`), or on
+    /// a hash that may be one (None). It waits for its amount check, as a payment over the wallet's own route does.
+    fn offer_recv_note_waiting_plain(&self, hash_hex: &str, amount_msat: u64, index: Option<u64>) {
+        let st = self.offer_recv_storage();
+        crate::offers_recv::set_waits(true);
+        match crate::offers_recv::load(&st) {
+            Ok(mut s) => {
+                if s.note_waiting_plain(hash_hex, amount_msat, index, current_time_secs()) {
+                    if let Err(e) = crate::offers_recv::save(&st, &s) { log::error!("[offer-recv] a waiting payment could not be written: {e}"); }
+                    crate::offers_stage0::log().line(format!("Step 2b: the provider's own Lightning payment arrived on this wallet's offer — {} msat, {} (payment hash {}…); it waits for its amount check",
+                        amount_msat, index.map(|n| format!("entry {n}")).unwrap_or_else(|| "its entry's number to be read from the provider's record".into()), &hash_hex[..12.min(hash_hex.len())]));
+                }
+            }
+            Err(e) => log::error!("[offer-recv] the records could not be read for a waiting payment: {e}"),
+        }
+    }
+
+    /// The payments that wait for their amount check: `[{"hash","amount_msat","index","tries"}]`.
+    pub fn offer_recv_waiting_json(&self) -> String {
+        let s = crate::offers_recv::load(&self.offer_recv_storage()).unwrap_or_default();
+        serde_json::Value::Array(s.waiting.iter().map(|(h, w)| serde_json::json!({ "hash": h, "amount_msat": w.amount_msat, "index": w.index, "tries": w.tries })).collect()).to_string()
+    }
+
+    /// What was issued for a payment this wallet took on its offer — `{"amount_msat","note","jit_fee_msat"}` — or ""
+    /// for none. v411: `jit_fee_msat` — the opening fee that came out of the payment (0: no channel was opened for it).
+    pub fn offer_recv_paid_json(&self, hash_hex: &str) -> String {
+        let s = crate::offers_recv::load(&self.offer_recv_storage()).unwrap_or_default();
+        s.paid.get(&hash_hex.trim().to_ascii_lowercase()).map(|i| serde_json::json!({ "amount_msat": i.amount_msat, "note": i.note, "jit_fee_msat": i.jit_fee_msat }).to_string()).unwrap_or_default()
+    }
+
+    /// THE AMOUNT CHECK AND THE TAKING (offers_recv.rs `decide`). `issued_body` is the provider's answer to
+    /// `lijox.offer_issued {hash}` ("" when it could not be asked). At least the invoice's amount arrived → the
+    /// payment is taken with the entry's derived secret; less → it goes back; not known → asked again, and after
+    /// TAKE_TRIES asks it goes back. Returns `{"taken"|"ask_again"|"sent_back": true, "why"}`.
+    pub fn offer_recv_take(&self, hash_hex: &str, issued_body: &str) -> LijResult<String> {
+        use bitcoin::hashes::Hash as _;
+        use crate::offers_recv::Decision;
+        let h = hash_hex.trim().to_ascii_lowercase();
+        let cm = self.channel_manager.as_ref().ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
+        let mut hash = [0u8; 32];
+        hex::decode_to_slice(&h, &mut hash).map_err(|_| LijError::Invoice("a payment hash is 64 hex letters".into()))?;
+        let st = self.offer_recv_storage();
+        let mut s = crate::offers_recv::load(&st)?;
+        let Some(w) = s.waiting.get(&h).cloned() else { crate::offers_recv::set_waits(!s.waiting.is_empty()); return Ok(serde_json::json!({ "unknown": true }).to_string()) };
+        let tries = w.tries + 1;
+        let last = tries >= crate::offers_recv::TAKE_TRIES;
+        let issued = crate::offers_recv::issued_for(issued_body, &h);
+        // v411: a payment noted without its entry's number (`find`) reads the number from the helper's record. The
+        // number is only a pointer: the secret derived for it must give this payment's hash, or nothing is taken.
+        let index = if w.find { issued.as_ref().and_then(|i| i.index) } else { Some(w.index) };
+        let pre = index.map(|n| self.root_key.offer_preimage(n));
+        let ours = pre.map(|p| bitcoin::hashes::sha256::Hash::hash(&p).to_byte_array() == hash);
+        let decision = match (ours, pre) {
+            (Some(true), Some(_)) => crate::offers_recv::decide(&w, issued.as_ref(), last, s.fee_allowed_msat()),
+            (Some(false), _) => Decision::SendBack("the entry's number does not give this payment's hash"),
+            // no number yet: the helper's record was not read, or it names none
+            _ if issued.is_none() && !last => Decision::AskAgain,
+            _ => Decision::SendBack("no entry of this wallet is known for this payment"),
+        };
+        let short = &h[..12];
+        let step = if w.plain { "Step 2b" } else { "Step 2a" };
+        let out = match (decision, pre) {
+            (Decision::Take(i), Some(pre)) => {
+                // the record is written BEFORE the claim: a phone that stops between the two lines is handed the
+                // payment again by the library at its next start, and takes it then
+                let (amount, fee) = (i.amount_msat, if w.plain { i.jit_fee_msat } else { 0 });
+                s.taken(&h, i);
+                crate::offers_recv::save(&st, &s)?;
+                cm.claim_funds(lightning::types::payment::PaymentPreimage(pre));
+                crate::offers_stage0::log().line(format!("{step}: the payment {short}… is TAKEN — {} msat arrived, the invoice asked {} msat{}", w.amount_msat, amount,
+                    if fee > 0 { format!("; a new channel was opened for it and its opening fee of {fee} msat came out of the payment") } else { String::new() }));
+                serde_json::json!({ "taken": true })
+            }
+            // not reached: `decide` is asked only with the entry's secret in hand. Nothing is taken without it.
+            (Decision::Take(_), None) => return Err(LijError::Node("offer_recv: a payment is taken only with its entry's secret".into())),
+            (Decision::AskAgain, _) => {
+                if let Some(x) = s.waiting.get_mut(&h) { x.tries = tries; }
+                crate::offers_recv::save(&st, &s)?;
+                serde_json::json!({ "ask_again": true, "tries": tries })
+            }
+            (Decision::SendBack(why), _) => {
+                s.waiting.remove(&h);
+                crate::offers_recv::save(&st, &s)?;
+                cm.fail_htlc_backwards(&lightning::types::payment::PaymentHash(hash));
+                crate::offers_stage0::log().line(format!("{step}: the payment {short}… is SENT BACK — {why} ({} msat arrived{})", w.amount_msat,
+                    issued.map(|i| format!(", the invoice asked {} msat{}", i.amount_msat, if i.jit_fee_msat > 0 { format!(" and states an opening fee of {} msat", i.jit_fee_msat) } else { String::new() })).unwrap_or_default()));
+                serde_json::json!({ "sent_back": true, "why": why })
+            }
+        };
+        crate::offers_recv::set_waits(!s.waiting.is_empty());
+        Ok(out.to_string())
+    }
+
+    /// D8 (DP 2026-12-08 22:38 "Agreed. Go.") — A PAYER AT THE SAME PROVIDER as the offer's wallet. LND never passes an
+    /// onion message back to the peer it came from, so this wallet's ask cannot be answered by onion message there:
+    /// the signed request goes inside the Lightning connection instead (lijox.offer_invoice). Ok(None): this offer is
+    /// not such a case (none of its first nodes is the provider in use, or the provider does not serve the call) —
+    /// the caller asks by onion message (`offer_ask`). Ok(Some(`{"id","request"}`)): the request is made, noted as
+    /// asked, and NOTHING is sent by this function. The checks and refusals are `offer_ask`'s.
+    pub fn offer_ask_inside_begin(&self, text: &str, typed_msat: u64, typed_quantity: u64, typed_note: &str) -> LijResult<Option<String>> {
+        use lightning::sign::{EntropySource, NodeSigner};
+        use lightning::util::ser::Writeable;
+        let no = |code: &str| LijError::Payment(crate::offers::refusal(code));
+        let cm = self.channel_manager.as_ref().ok_or_else(|| LijError::Node("no channel manager".into()))?;
+        let Some(provider) = self.offer_recv_provider() else { return Ok(None) };
+        let facts = crate::offers::read_offer(text, self.network, crate::storage::now_ms() / 1000);
+        if !facts.payable { return Ok(None); }   // offer_ask says why
+        if !facts.first_nodes.iter().any(|n| n.eq_ignore_ascii_case(&provider.to_string())) { return Ok(None); }
+        if self.lijox_active_serves("lijox.offer_invoice").is_none() { return Ok(None); }
+        if cm.list_usable_channels().is_empty() { return Ok(None); }   // offer_ask says "no_channel"
+        let quantity = crate::offers::quantity_to_ask(&facts, typed_quantity).map_err(no)?;
+        let one_msat = crate::offers::amount_to_ask(facts.amount_msat, typed_msat).map_err(no)?;
+        let amount_msat = match (facts.amount_msat, quantity) {
+            (Some(each), Some(q)) => each.checked_mul(q).ok_or_else(|| no("amount_above_maximum"))?,
+            _ => one_msat,
+        };
+        let note = crate::offers::note_to_ask(typed_note);
+        let offer = crate::offers::parse_offer(text).ok_or_else(|| no("not_an_offer"))?;
+        let id = lightning::ln::channelmanager::PaymentId(self.keys_manager.get_secure_random_bytes());
+        let nonce = lightning::offers::nonce::Nonce::from_entropy_source(&*self.keys_manager);
+        let expanded = self.keys_manager.get_expanded_key();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let failed = |e: lightning::offers::parse::Bolt12SemanticError| { log::warn!("[offer] the request for the provider could not be made: {e:?}"); no("request_failed") };
+        // the library's own order (channelmanager.rs pay_for_offer_intern): chain, quantity, amount, note
+        let mut b = offer.request_invoice(&expanded, nonce, &secp, id).map_err(failed)?.chain(self.network).map_err(failed)?;
+        if let Some(q) = quantity { b = b.quantity(q).map_err(failed)?; }
+        if facts.amount_msat.is_none() { b = b.amount_msats(amount_msat).map_err(failed)?; }
+        if let Some(n) = note.clone() { b = b.payer_note(n); }
+        let request = b.build_and_sign().map_err(failed)?;
+        crate::offers::inside_asks().lock().unwrap().insert(id.0, nonce);
+        crate::offers::asks().asked(id.0, &facts, amount_msat, quantity, note.clone(), crate::storage::now_ms());
+        crate::offers::asks().set_request(&id.0, request.clone(), self.lijox_active_serves("lijox.offer_hold").is_some());   // v413: kept for a payment on a static invoice
+        crate::offers_stage0::log().line(format!("Step 2a: an offer of a wallet at this wallet's own provider — its invoice is asked INSIDE the Lightning connection, {} msat (request {}…)", amount_msat, &hex::encode(id.0)[..12]));
+        Ok(Some(serde_json::json!({ "id": hex::encode(id.0), "request": hex::encode(request.encode()) }).to_string()))
+    }
+
+    /// v413 (BOLT 12 Step 3, the paying side — docs/design/bolt12/step3-r3.md section 3): THE STATIC INVOICES THAT
+    /// HAVE ARRIVED ARE HELD AGAINST THEIR REQUESTS (crate::offers::Asks::static_back): for the same code as the
+    /// request, in date; the payment's secret is picked here (32 fresh random bytes — its SHA-256 is the payment
+    /// hash). One that passes is kept for Review; the library's own entry for the request is given up, as it is
+    /// when an invoice comes (this wallet pays by a route it builds itself). Called whenever the page reads a
+    /// request's state, and when a static invoice comes inside the connection. Returns how many were kept.
+    pub fn offer_static_settle(&self) -> usize {
+        use lightning::sign::EntropySource as _;
+        let waiting = crate::offers::asks().static_waiting();
+        if waiting.is_empty() { return 0; }
+        let provider = self.active_lsp.as_ref()
+            .and_then(|a| hex::decode(&a.info.pubkey).ok())
+            .and_then(|b| bitcoin::secp256k1::PublicKey::from_slice(&b).ok());
+        let mut kept = 0usize;
+        for id in waiting {
+            let secret = self.keys_manager.get_secure_random_bytes();
+            let ok = crate::offers::asks().static_back(&id, secret, provider.as_ref(), crate::storage::now_ms() / 1000);
+            if ok { kept += 1; }
+            crate::offers_stage0::log().line(format!("Step 3: the static invoice for request {}… {}", &hex::encode(id)[..12],
+                if ok { "is for the same code as the request and in date — kept for Review; its payment will be HELD at this wallet's provider until the payee's wallet opens" } else { "was not kept (the request reads as refused)" }));
+            if let Some(cm) = self.channel_manager.as_ref() { cm.abandon_payment(lightning::ln::channelmanager::PaymentId(id)); }
+        }
+        kept
+    }
+
+    /// v413: a static invoice that came INSIDE the Lightning connection (a payee at this wallet's own provider, its
+    /// wallet closed) for the request `id_hex`. Read, put aside and held against the request as one that came by
+    /// onion message is. True: kept for Review — the invoice that came beside it is then not used.
+    pub fn offer_ask_inside_static(&self, id_hex: &str, static_invoice_hex: &str) -> bool {
+        let Some(id) = hex::decode(id_hex.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return false };
+        let Some(bytes) = hex::decode(static_invoice_hex.trim()).ok().filter(|b| !b.is_empty()) else { return false };
+        let Ok(invoice) = lightning::offers::static_invoice::StaticInvoice::try_from(bytes) else { return false };
+        // looked at before anything is changed: one that would not be kept leaves the request as it is, and the
+        // invoice that came beside it is used
+        let fits = crate::offers::asks().get(&id).filter(|a| a.takes_static).and_then(|a| a.request).map(|request| invoice.lij_is_from_same_offer(&request)
+            && invoice.created_at().as_secs().saturating_add(invoice.relative_expiry().as_secs()) > crate::storage::now_ms() / 1000).unwrap_or(false);
+        if !fits { return false; }
+        if !crate::offers::asks().static_arrived(&id, invoice) { return false; }
+        self.offer_static_settle();
+        let kept = matches!(crate::offers::asks().get(&id).map(|a| a.state), Some(crate::offers::AskState::Static { .. }));
+        if kept { crate::offers::inside_asks().lock().unwrap().remove(&id); }
+        kept
+    }
+
+    /// v413: for a handle whose payment is HELD (a static invoice): what this wallet's provider is asked to hold —
+    /// `{"payment_hash","payee_msat","blocks","waiting_routes":[hex]}`. "" for anything else.
+    pub fn offer_hold_facts_json(&self, text: &str) -> String {
+        match crate::offers::pay_view(text, crate::storage::now_ms() / 1000) {
+            Some(Ok(pv)) => match pv.held {
+                Some(h) => serde_json::json!({
+                    "payment_hash": hex::encode(pv.payment_hash.0), "payee_msat": pv.payee_msat, "blocks": h.hold_blocks,
+                    "waiting_routes": h.waiting_routes.iter().map(hex::encode).collect::<Vec<_>>(),
+                }).to_string(),
+                None => String::new(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// D8: the provider's answer to the request `id_hex`. An invoice (hex) is CHECKED AGAINST THE REQUEST — the
+    /// library's own check of an invoice against the payer's data — and kept for Review as an invoice that came by
+    /// onion message is. Anything else (`invoice_hex` empty, unreadable, or not for this request): the request is
+    /// given up and false comes back — the caller then asks by onion message.
+    pub fn offer_ask_inside_answer(&self, id_hex: &str, invoice_hex: &str) -> bool {
+        use lightning::sign::NodeSigner;
+        let Some(id) = hex::decode(id_hex.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { return false };
+        let Some(nonce) = crate::offers::inside_asks().lock().unwrap().remove(&id) else { return false };
+        let give_up = |why: &str| { crate::offers::asks().forget(&id); crate::offers_stage0::log().line(format!("Step 2a: the provider gave no invoice inside the connection for request {}… ({why}) — asking by onion message", &hex::encode(id)[..12])); false };
+        let Some(bytes) = hex::decode(invoice_hex.trim()).ok().filter(|b| !b.is_empty()) else { return give_up("no invoice") };
+        let Ok(invoice) = lightning::offers::invoice::Bolt12Invoice::try_from(bytes) else { return give_up("the invoice cannot be read") };
+        let pid = lightning::ln::channelmanager::PaymentId(id);
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        if invoice.verify_using_payer_data(pid, nonce, &self.keys_manager.get_expanded_key(), &secp) != Ok(pid) { return give_up("the invoice is not for this request"); }
+        let provider = self.offer_recv_provider();
+        if !crate::offers::asks().invoice_back(&id, invoice.clone(), provider.as_ref()) { return give_up("the request is no longer waiting"); }
+        crate::offers_stage0::log().line(format!("Step 2a: THE INVOICE CAME INSIDE THE CONNECTION AND IS CHECKED (request {}…): {} msat, signed by {}…; kept for Review", &hex::encode(id)[..12], invoice.amount_msats(), crate::offers_stage0::short(&invoice.signing_pubkey())));
+        true
+    }
+
+    pub fn bolt12_stage0_log_json(&self) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(&crate::offers_stage0::log().json()).unwrap_or_else(|_| serde_json::json!({}));
+        v["on"] = serde_json::json!(self.onion_messenger.is_some());
+        v.to_string()
+    }
+
+    /// Stage 0: what the library needs of each channel to build a hidden payment route through the provider
+    /// (router.rs create_blinded_payment_paths) and a route back for messages — read, nothing changed.
+    pub fn bolt12_stage0_channels_json(&self) -> String {
+        let cm = match self.channel_manager.as_ref() { Some(c) => c, None => return "[]".into() };
+        let v: Vec<serde_json::Value> = cm.list_channels().iter().map(|d| serde_json::json!({
+            "peer": crate::offers_stage0::short(&d.counterparty.node_id),
+            "usable": d.is_usable,
+            "announced": d.is_announced,
+            "peer_takes_onion_messages": d.counterparty.features.supports_onion_messages(),
+            "peer_forwards_hidden_routes": d.counterparty.features.supports_route_blinding(),
+            "has_a_number_for_incoming_payments": d.get_inbound_payment_scid().is_some(),
+            "peer_forwarding_terms_known": d.counterparty.forwarding_info.is_some(),
+            "inbound_capacity_msat": d.inbound_capacity_msat,
+        })).collect();
+        serde_json::Value::Array(v).to_string()
+    }
+
+    /// v404 (the public key review, finding 8 — docs/design/black-start/kit-write-word-r1.md): the write word this
+    /// wallet's Black start kit carries to ONE holder (RootKey::kit_write_word), hex. The page puts it beside the kit
+    /// in the body it sends to that holder. `holder_pubkey_hex`: the holder's node public key, 33 bytes.
+    pub fn black_start_write_word(&self, holder_pubkey_hex: &str) -> LijResult<String> {
+        let pk = hex::decode(holder_pubkey_hex.trim()).map_err(|e| LijError::Key(format!("holder key: {e}")))?;
+        if pk.len() != 33 || (pk[0] != 2 && pk[0] != 3) {
+            return Err(LijError::Key("holder key: not a 33-byte public key".into()));
+        }
+        Ok(hex::encode(self.root_key.kit_write_word(&pk)))
     }
 
     /// v276 (Black Start): a fingerprint of what the kit would contain — SHA-256 over the sorted
@@ -9917,7 +10916,7 @@ impl LijNode {
         // v309 (S56): the number is PEEKED here and committed only once the cloud accepted the copy (or the device
         // file was written) — see storage::backup_version_commit; a refused upload no longer uses up a number
         let version = crate::storage::backup_version_peek(self.storage.as_ref())?;
-        let pubkey_hex = self.root_key.portable_pubkey_hex()?;
+        let pubkey_hex = self.root_key.backup_label()?;   // v404: the copy's name once this wallet has moved; the m/525h public key before, as to v403
         Ok(Some(crate::storage::StateBlob {
             version,
             encrypted_data,
@@ -10917,6 +11916,300 @@ fn parse_lnd_msat(v: Option<&serde_json::Value>) -> LijResult<u64> {
     Err(LijError::Payment("msat field has unexpected type".into()))
 }
 
+// ── BOLT 12 Step 1 (prepared): the request's calls on a real node ─────────────────────────────────────────────────
+#[cfg(test)]
+mod offer_step1_tests {
+    use super::*;
+    use crate::storage::native_storage::MemoryStorage;
+    use lightning::offers::offer::OfferBuilder;
+
+    fn cfg() -> WalletConfig {
+        WalletConfig { network: "bitcoin".into(), worker_url: "http://localhost".into(), backup_auth_token: "".into(),
+            esplora_url: "http://localhost".into(), preferred_lsp_pubkey: None, route_pref: None, worker_reach: None }
+    }
+    /// A node. (To v407 it was started with the BOLT 12 switch as given; v408 took the switch out.)
+    async fn node() -> LijNode {
+        let (root_key, _) = RootKey::generate(Network::Bitcoin).unwrap();
+        let storage: Arc<dyn LijStorage> = Arc::new(MemoryStorage::new());
+        LijNode::new(root_key, cfg(), storage).await.unwrap()
+    }
+    fn pk(b: u8) -> bitcoin::secp256k1::PublicKey {
+        bitcoin::secp256k1::PublicKey::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &bitcoin::secp256k1::SecretKey::from_slice(&[b; 32]).unwrap())
+    }
+    fn offer(amount_msat: Option<u64>) -> String {
+        let b = OfferBuilder::new(pk(9)).description("coffee".into());
+        match amount_msat { Some(a) => b.amount_msats(a), None => b }.build().unwrap().to_string()
+    }
+    fn refusal(r: LijResult<String>) -> String { r.unwrap_err().to_string() }
+
+    #[tokio::test]
+    async fn v408_without_a_switch_an_offer_is_read_and_a_wallet_with_no_channel_is_told_so() {
+        let node = node().await;
+        let facts: serde_json::Value = serde_json::from_str(&node.offer_facts_json(&offer(Some(21_000)))).unwrap();
+        assert_eq!((facts["payable"].as_bool(), facts["amount_msat"].as_u64(), facts["description"].as_str()), (Some(true), Some(21_000), Some("coffee")));
+        let said = refusal(node.offer_ask(&offer(Some(21_000)), 0, 0, ""));
+        assert!(!said.contains("BOLT12_TEST_OFF"), "the switch's refusal is gone: {said}");
+        assert!(said.contains("no_channel"), "a wallet with no channel yet cannot pay an offer and is told so: {said}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&node.offer_facts_json("lnbc1notanoffer")).unwrap()["why_not"], "not_an_offer");
+    }
+
+    #[tokio::test]
+    async fn the_offers_first_node_is_held_against_what_the_provider_says_of_its_peers() {
+        let node = node().await;
+        let _turn = crate::offers_stage0::PROVIDER_PEERS_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        crate::offers_stage0::forget_provider_peers();
+        let text = offer(Some(21_000));   // no route of its own: the node to reach is its signing key, pk(9)
+        let first = pk(9).to_string();
+        // the provider has said nothing (an adapter before 0.149.0)
+        let v: serde_json::Value = serde_json::from_str(&node.offer_reach_json(&text, None)).unwrap();
+        assert_eq!((v["payable"].as_bool(), v["known"].as_bool(), v["reached"].as_bool()), (Some(true), Some(false), Some(false)));
+        assert_eq!(v["first_nodes"][0].as_str(), Some(first.as_str()));
+        assert_eq!(v["connect_to"].as_str(), Some(first.as_str()));
+        // the provider is connected to other nodes only: the first node is the one to connect to
+        let others = serde_json::json!({ "peers": [{ "node": pk(31).to_string(), "channel": true }] }).to_string();
+        let v: serde_json::Value = serde_json::from_str(&node.offer_reach_json(&text, Some(&others))).unwrap();
+        assert_eq!((v["known"].as_bool(), v["reached"].as_bool(), v["connect_to"].as_str()), (Some(true), Some(false), Some(first.as_str())));
+        // the provider is connected to it: reached, nothing to connect to — and kept for the next look
+        let with_it = serde_json::json!({ "peers": [{ "node": pk(31).to_string(), "channel": true }, { "node": first, "channel": false }] }).to_string();
+        let v: serde_json::Value = serde_json::from_str(&node.offer_reach_json(&text, Some(&with_it))).unwrap();
+        assert_eq!((v["reached"].as_bool(), v["reached_node"].as_str(), v["connect_to"].is_null()), (Some(true), Some(first.as_str()), true));
+        let v: serde_json::Value = serde_json::from_str(&node.offer_reach_json(&text, None)).unwrap();
+        assert_eq!((v["known"].as_bool(), v["reached"].as_bool()), (Some(true), Some(true)), "read from what was kept");
+        // what is no offer names no node
+        let v: serde_json::Value = serde_json::from_str(&node.offer_reach_json("lnbc1notanoffer", None)).unwrap();
+        assert_eq!((v["payable"].as_bool(), v["reached"].as_bool(), v["connect_to"].is_null()), (Some(false), Some(false), true));
+        crate::offers_stage0::forget_provider_peers();
+    }
+
+    #[tokio::test]
+    async fn each_thing_in_the_way_of_an_ask_is_named_and_nothing_is_sent() {
+        let node = node().await;
+        let before = crate::offers::asks().len();
+        assert!(refusal(node.offer_ask("lnbc1notanoffer", 0, 0, "")).contains("offer:not_an_offer"));
+        assert!(refusal(node.offer_ask(&offer(None), 0, 0, "")).contains("offer:needs_amount"));
+        assert!(refusal(node.offer_ask(&offer(Some(21_000)), 22_000, 0, "")).contains("offer:amount_is_fixed"));
+        let expired = OfferBuilder::new(pk(9)).amount_msats(1_000).absolute_expiry(std::time::Duration::from_secs(1_000)).build().unwrap().to_string();
+        assert!(refusal(node.offer_ask(&expired, 0, 0, "")).contains("offer:expired"));
+        let testnet = OfferBuilder::new(pk(9)).amount_msats(1_000).chain(Network::Testnet).build().unwrap().to_string();
+        assert!(refusal(node.offer_ask(&testnet, 0, 0, "")).contains("offer:other_network"));
+        // a good offer, and a wallet with no channel: said as that, before any request is made
+        assert!(refusal(node.offer_ask(&offer(Some(21_000)), 0, 0, "")).contains("offer:no_channel"));
+        assert!(refusal(node.offer_ask(&offer(None), 5_000, 0, "")).contains("offer:no_channel"));
+        // quantity: an offer that takes one only, one that asks how many, one with a most; and a note
+        use lightning::offers::offer::Quantity;
+        assert!(refusal(node.offer_ask(&offer(Some(21_000)), 0, 2, "")).contains("offer:takes_one_only"));
+        assert!(refusal(node.offer_ask(&offer(Some(21_000)), 0, 1, "one is one")).contains("offer:no_channel"), "a quantity of one for an offer that takes one is no quantity");
+        let any = OfferBuilder::new(pk(9)).amount_msats(1_000).supported_quantity(Quantity::Unbounded).build().unwrap().to_string();
+        assert!(refusal(node.offer_ask(&any, 0, 0, "")).contains("offer:needs_quantity"));
+        assert!(refusal(node.offer_ask(&any, 0, 3, "three, please")).contains("offer:no_channel"), "three of them: read and accepted up to the channel");
+        assert!(refusal(node.offer_ask(&any, 0, u64::MAX, "")).contains("offer:amount_above_maximum"), "an amount that does not fit a number is refused, not wrapped");
+        let some = OfferBuilder::new(pk(9)).amount_msats(1_000).supported_quantity(Quantity::Bounded(std::num::NonZeroU64::new(12).unwrap())).build().unwrap().to_string();
+        assert!(refusal(node.offer_ask(&some, 0, 13, "")).contains("offer:quantity_above_most"));
+        assert!(refusal(node.offer_ask(&some, 0, 12, "")).contains("offer:no_channel"));
+        assert_eq!(crate::offers::asks().len(), before, "no request was kept");
+        assert!(node.channel_manager.as_ref().unwrap().list_recent_payments().is_empty(), "and the library holds none");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&node.offer_state_json(&"ab".repeat(32))).unwrap()["state"], "unknown");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&node.offer_state_json("not hex")).unwrap()["state"], "unknown");
+    }
+}
+
+// ── v406: the sweeper is asked ─────────────────────────────────────────────────────────────────────────────────────
+// The field case of 2026-12-07 (crate::sweeper::ask_sweep has the account): two outputs of this wallet's own close
+// transactions (here 40,000 and 20,000 sats), both past their waiting time, held by the sweeper as "pending_broadcast" for 6
+// and 7 days; the sweeper at the newest block; nothing in the broadcaster. These tests run the REAL sweeper of a real
+// node (its keys, its storage, its broadcaster, its fee estimator) from "the output is handed over" to "the
+// transaction is in the broadcaster's hands", through the node's own background tick.
+#[cfg(test)]
+mod v406_sweep_tests {
+    use super::*;
+    use crate::storage::native_storage::MemoryStorage;
+    use bitcoin::hashes::Hash;
+    use lightning::chain::transaction::OutPoint;
+    use lightning::chain::Confirm;
+    use lightning::ln::channel_keys::{DelayedPaymentKey, RevocationKey};
+    use lightning::sign::{DelayedPaymentOutputDescriptor, SpendableOutputDescriptor as SOD};
+    use lightning::util::sweep::OutputSpendStatus as St;
+
+    const CSV: u16 = 144;
+    const TIP: u32 = 979_245;
+
+    fn cfg() -> WalletConfig {
+        WalletConfig { network: "regtest".into(), worker_url: "http://localhost".into(), backup_auth_token: "".into(),
+            esplora_url: "http://localhost".into(), preferred_lsp_pubkey: None, route_pref: None, worker_reach: None }
+    }
+    async fn node() -> LijNode {
+        let (root_key, _) = RootKey::generate(Network::Regtest).unwrap();
+        let storage: Arc<dyn LijStorage> = Arc::new(MemoryStorage::new());
+        LijNode::new(root_key, cfg(), storage).await.unwrap()
+    }
+    /// An output of this wallet's own close transaction, as the library makes it: the script that pays, after CSV
+    /// blocks, the channel's delayed key — made here from THIS node's own key for the channel, so the sweeper's
+    /// signature is checked against it by the library (`sign_dynamic_p2wsh_input` refuses any other script).
+    fn own_close_output(node: &LijNode, n: u8, sats: u64) -> SOD {
+        use lightning::sign::ChannelSigner;
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let pk = |b: u8| bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &bitcoin::secp256k1::SecretKey::from_slice(&[b; 32]).unwrap());
+        let channel_keys_id = [n; 32];
+        let per_commitment_point = pk(n + 1);
+        let revocation_pubkey = RevocationKey(pk(n + 2));
+        let basepoint = node.keys_manager.derive_channel_keys(&channel_keys_id).pubkeys(&secp).delayed_payment_basepoint;
+        let delayed_key = DelayedPaymentKey::from_basepoint(&secp, &basepoint, &per_commitment_point);
+        let script = lightning::ln::chan_utils::get_revokeable_redeemscript(&revocation_pubkey, CSV, &delayed_key);
+        SOD::DelayedPaymentOutput(DelayedPaymentOutputDescriptor {
+            outpoint: OutPoint { txid: bitcoin::Txid::from_byte_array([n; 32]), index: 0 },
+            per_commitment_point,
+            to_self_delay: CSV,
+            output: bitcoin::TxOut { value: bitcoin::Amount::from_sat(sats), script_pubkey: script.to_p2wsh() },
+            revocation_pubkey,
+            channel_keys_id,
+            channel_value_satoshis: 100_000,
+            channel_transaction_parameters: None,
+        })
+    }
+    fn block(node: &LijNode, height: u32) {
+        // the header the engine's own reconcile makes (reconcile_sweeper_confirmations): the sweeper reads its hash only
+        let header = Header { version: BlockVersion::TWO, prev_blockhash: BlockHash::all_zeros(), merkle_root: TxMerkleNode::from_byte_array([height as u8; 32]),
+            time: height, bits: CompactTarget::from_consensus(0x207fffff), nonce: 0 };
+        node.output_sweeper_as_confirm().unwrap().best_block_updated(&header, height);
+    }
+    fn statuses(node: &LijNode) -> Vec<&'static str> {
+        node.output_sweeper().unwrap().tracked_spendable_outputs().iter().map(|o| match o.status {
+            St::PendingInitialBroadcast { .. } => "pending_broadcast",
+            St::PendingFirstConfirmation { .. } => "sweeping",
+            St::PendingThresholdConfirmations { .. } => "confirming",
+        }).collect()
+    }
+    fn sent(node: &LijNode, n: u8) -> Option<bitcoin::Transaction> {
+        node.broadcaster.recent_spending(&bitcoin::Txid::from_byte_array([n; 32]).to_string(), 0)
+            .map(|raw| bitcoin::consensus::encode::deserialize::<bitcoin::Transaction>(&raw).unwrap())
+    }
+    fn track(node: &LijNode, outs: Vec<SOD>) {
+        node.output_sweeper().unwrap().track_spendable_outputs(outs, Some(lightning::ln::types::ChannelId([7; 32])), true, None).unwrap();
+    }
+
+    #[test]
+    fn the_engine_asks_every_30_ticks_and_not_at_the_first() {
+        assert!(!crate::sweeper::sweep_ask_due(0) && !crate::sweeper::sweep_ask_due(1) && !crate::sweeper::sweep_ask_due(29));
+        assert!(crate::sweeper::sweep_ask_due(30) && !crate::sweeper::sweep_ask_due(31) && crate::sweeper::sweep_ask_due(60) && crate::sweeper::sweep_ask_due(3600));
+        assert_eq!((1..=3600u64).filter(|t| crate::sweeper::sweep_ask_due(*t)).count(), 120, "120 asks an hour");
+    }
+
+    /// THE FAULT, as the library is: an output handed to the sweeper and any number of new blocks send nothing.
+    #[tokio::test]
+    async fn the_librarys_sweeper_sends_nothing_on_a_new_block_or_on_tracking() {
+        let node = node().await;
+        track(&node, vec![own_close_output(&node, 0x21, 40_000), own_close_output(&node, 0x41, 20_000)]);
+        assert_eq!(statuses(&node), vec!["pending_broadcast", "pending_broadcast"]);
+        for h in TIP..TIP + 5 { block(&node, h); }
+        assert_eq!(node.output_sweeper().unwrap().current_best_block().height, TIP + 4, "the sweeper is at the newest block");
+        assert_eq!(statuses(&node), vec!["pending_broadcast", "pending_broadcast"], "the field report's state: at the newest block, still pending");
+        assert_eq!(node.broadcaster.queue_depth(), 0, "and nothing in the broadcaster");
+        assert!(sent(&node, 0x21).is_none() && sent(&node, 0x41).is_none());
+    }
+
+    /// THE REPAIR, through the node's own background tick: at the 30th tick ONE transaction that spends both outputs
+    /// is in the broadcaster's hands; each input carries its waiting time; it pays one output to this wallet.
+    #[tokio::test]
+    async fn the_background_tick_sends_the_field_cases_two_outputs_in_one_transaction() {
+        let node = node().await;
+        track(&node, vec![own_close_output(&node, 0x21, 40_000), own_close_output(&node, 0x41, 20_000)]);
+        block(&node, TIP);
+        for t in 1..30u64 { node.background_tick(t).unwrap(); }
+        assert_eq!(node.broadcaster.queue_depth(), 0, "no ask before the 30th tick");
+        assert_eq!(statuses(&node), vec!["pending_broadcast", "pending_broadcast"]);
+
+        node.background_tick(30).unwrap();
+        assert_eq!(node.broadcaster.queue_depth(), 1, "ONE transaction");
+        assert_eq!(statuses(&node), vec!["sweeping", "sweeping"], "both outputs: sent, waiting for a block");
+        let tx = sent(&node, 0x21).expect("a transaction that spends the first output");
+        assert_eq!(sent(&node, 0x41).expect("and the second").compute_txid(), tx.compute_txid(), "the same transaction");
+        assert_eq!(tx.input.len(), 2);
+        assert!(tx.input.iter().all(|i| i.sequence.0 == CSV as u32 && !i.witness.is_empty()), "each input signed, with its waiting time");
+        assert_eq!(tx.lock_time.to_consensus_u32(), TIP, "valid from the block the sweeper stands at");
+        assert_eq!(tx.output.len(), 1, "one output");
+        let paid = tx.output[0].value.to_sat();
+        assert!(paid < 60_000 && paid > 60_000 - 5_000, "the two amounts less the transaction's fee: {paid}");
+        assert!(tx.output[0].script_pubkey.is_p2wpkh(), "to an on-chain address of this wallet");
+    }
+
+    /// v407: the transaction the sweeper really makes meets the watcher's rule for "this wallet's sweep" — it pays
+    /// an address of the wallet's on-chain balance (m/84), at an index the watcher's table reaches.
+    #[tokio::test]
+    async fn v407_the_sweepers_own_transaction_pays_an_address_the_watchers_rule_knows() {
+        let node = node().await;
+        track(&node, vec![own_close_output(&node, 0x21, 40_000)]);
+        block(&node, TIP);
+        node.background_tick(30).unwrap();
+        let tx = sent(&node, 0x21).expect("the sweep");
+        let paid_to = hex::encode(tx.output[0].script_pubkey.as_bytes());
+        let counter = node.signer_provider.peek_counter().unwrap();
+        assert!(crate::closed_channel_watcher::is_onchain_script_for(&node.root_key, Network::Regtest, counter, &paid_to),
+            "the sweep's output is an on-chain address of this wallet within the table (counter {counter})");
+        assert!(!crate::closed_channel_watcher::is_onchain_script_for(&node.root_key, Network::Regtest, counter, &hex::encode(tx.output[0].script_pubkey.as_bytes()).replace("0014", "0015")), "and not any script");
+    }
+
+    /// The library's own limits hold under the engine's asking: one send per output per block; again at the next
+    /// block while unconfirmed; nothing more once the sweep is confirmed.
+    #[tokio::test]
+    async fn one_send_per_block_and_none_after_the_sweep_is_confirmed() {
+        let node = node().await;
+        track(&node, vec![own_close_output(&node, 0x21, 40_000)]);
+        block(&node, TIP);
+        node.background_tick(30).unwrap();
+        assert_eq!(node.broadcaster.queue_depth(), 1);
+        let first = sent(&node, 0x21).unwrap();
+        node.background_tick(60).unwrap();
+        node.background_tick(90).unwrap();
+        assert_eq!(node.broadcaster.queue_depth(), 1, "the same block: asked twice more, nothing more sent");
+
+        block(&node, TIP + 1);
+        node.background_tick(120).unwrap();
+        assert_eq!(node.broadcaster.queue_depth(), 2, "a new block and still unconfirmed: sent again (the library's rule since before 0.2)");
+        let second = sent(&node, 0x21).unwrap();
+        assert_eq!(second.lock_time.to_consensus_u32(), TIP + 1);
+        assert_eq!(second.input[0].previous_output, first.input[0].previous_output, "the same output");
+
+        // the on-chain sync hands the confirmed sweep to the sweeper (reconcile_sweeper_confirmations, v102)
+        assert_eq!(node.sweeper_pending_first_count(), 1);
+        assert_eq!(node.reconcile_sweeper_confirmations(&[(TIP + 2, first.clone())]), 1);
+        assert_eq!(statuses(&node), vec!["confirming"]);
+        assert_eq!(node.sweeper_pending_first_count(), 0);
+        block(&node, TIP + 3);
+        node.background_tick(150).unwrap();
+        assert_eq!(node.broadcaster.queue_depth(), 2, "confirmed: nothing more is sent");
+    }
+
+    /// A wallet with nothing to sweep — every wallet but the few with such a close: the ask does nothing at all.
+    #[tokio::test]
+    async fn with_nothing_to_sweep_the_ask_does_nothing() {
+        let node = node().await;
+        block(&node, TIP);
+        assert!(node.sweep_due_outputs(), "the library ran to its end");
+        for t in 1..=120u64 { node.background_tick(t).unwrap(); }
+        assert_eq!(node.broadcaster.queue_depth(), 0);
+        assert!(node.output_sweeper().unwrap().tracked_spendable_outputs().is_empty());
+    }
+
+    /// An output the wallet does not sweep (a cooperative close's own-address output, kept by a wallet from before
+    /// v128) stays out of the spend and does not stop the others (the library copy's v150 change).
+    #[tokio::test]
+    async fn an_old_own_address_output_in_the_list_does_not_stop_the_sweep() {
+        let node = node().await;
+        let own_address = SOD::StaticOutput {
+            outpoint: OutPoint { txid: bitcoin::Txid::from_byte_array([0x61; 32]), index: 0 },
+            output: bitcoin::TxOut { value: bitcoin::Amount::from_sat(50_000), script_pubkey: bitcoin::ScriptBuf::new() },
+            channel_keys_id: None,
+        };
+        node.output_sweeper().unwrap().track_spendable_outputs(vec![own_address, own_close_output(&node, 0x21, 40_000)], None, false, None).unwrap();
+        block(&node, TIP);
+        node.background_tick(30).unwrap();
+        assert_eq!(node.broadcaster.queue_depth(), 1);
+        let tx = sent(&node, 0x21).unwrap();
+        assert_eq!(tx.input.len(), 1, "only the output that needs a sweep");
+        assert_eq!(statuses(&node), vec!["pending_broadcast", "sweeping"]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10962,6 +12255,139 @@ mod tests {
             preferred_lsp_pubkey: None,
             route_pref: None, worker_reach: None,   // v349
         }
+    }
+
+    // ── v411, BOLT 12 Step 2b: the provider's own plain payment on one of this wallet's entries ──────────────────
+    /// What the engine does around the claim, with a real node and no network: the hash of a plain payment is found
+    /// among the wallet's last 512 entry numbers; the payment waits; the amount check takes the opening fee into
+    /// account within the wallet user's limit; a payment noted without its entry's number reads the number from the
+    /// helper's record, and the secret derived for it must give the payment's hash. (The payment itself — the
+    /// library handing it over with the entry's payment address value — is the library copy's lij_offer_jit_tests.rs.)
+    #[tokio::test]
+    async fn v411_a_plain_payment_on_an_entrys_hash_is_found_waits_and_is_taken_less_its_opening_fee() {
+        use bitcoin::hashes::{sha256, Hash};
+        let (root_key, mnemonic) = RootKey::generate(Network::Regtest).unwrap();
+        let again = RootKey::from_mnemonic(&mnemonic, Network::Regtest).unwrap();
+        let storage: Arc<dyn LijStorage> = Arc::new(MemoryStorage::new());
+        let node = LijNode::new(root_key, test_config(), storage.clone()).await.unwrap();
+        node.set_sync_state(SyncState::Ready);
+        let _ = node.create_invoice(Some(1_000), "test", 3600);   // a channel manager exists
+        let hash_of = |n: u64| hex::encode(sha256::Hash::hash(&again.offer_preimage(n)).to_byte_array());
+        let body = |h: &str, amount: u64, fee: u64, index: Option<u64>| {
+            let mut r = serde_json::json!({ "hash": h, "amount_msat": amount, "payer_note": "two flat whites", "at": 5 });
+            if fee > 0 { r["jit_fee_msat"] = fee.into(); }
+            if let Some(i) = index { r["index"] = i.into(); }
+            serde_json::json!({ "ok": true, "issued": [r] }).to_string()
+        };
+        let took = |h: &str, b: &str| -> serde_json::Value { serde_json::from_str(&node.offer_recv_take(h, b).unwrap()).unwrap() };
+        let st = node.offer_recv_storage();
+
+        // a wallet that never made a code and has no provider in use: nothing is derived, the hash is nobody's
+        assert_eq!(node.offer_recv_plain_search(&hash_of(1_796_800_007)), None);
+        // the state's new fields for such a wallet
+        let state: serde_json::Value = serde_json::from_str(&node.offer_recv_state_json()).unwrap();
+        assert_eq!((state["jit"].as_bool(), state["jit_on"].as_bool(), state["fee_limit_sats"].as_u64(), state["has_channel"].as_bool(), state["lacks_only_a_channel"].as_bool()), (Some(false), Some(true), Some(10_000), Some(false), Some(false)));
+
+        // the wallet has handed entries up to number 1,796,800,029
+        let mut s = crate::offers_recv::load(&st).unwrap();
+        s.next_index = 1_796_800_030; s.jit = true;
+        crate::offers_recv::save(&st, &s).unwrap();
+        assert_eq!(node.offer_recv_plain_search(&hash_of(1_796_800_007)), Some(Some(1_796_800_007)), "found by derivation");
+        assert_eq!(node.offer_recv_plain_search(&hash_of(1_796_800_029)), Some(Some(1_796_800_029)), "the newest");
+        assert_eq!(node.offer_recv_plain_search(&hash_of(1_796_800_030 - crate::offers_recv::SEARCH_LAST)), Some(Some(1_796_800_030 - crate::offers_recv::SEARCH_LAST)), "the oldest of the last 512");
+        assert_eq!(node.offer_recv_plain_search(&hash_of(1_796_800_030 - crate::offers_recv::SEARCH_LAST - 1)), None, "one before them is not looked at");
+        assert_eq!(node.offer_recv_plain_search(&hash_of(1_796_800_030)), None, "a number not handed yet");
+        assert_eq!(node.offer_recv_plain_search(&"ab".repeat(32)), None, "a hash that is no entry's");
+        assert_eq!(node.offer_recv_plain_search("not a hash"), None);
+
+        // 1. an invoice for 50,000 sats, an opening fee of 1,000: 49,000 arrive, wait, and are taken
+        let h = hash_of(1_796_800_007);
+        node.offer_recv_note_waiting_plain(&h, 49_000_000, Some(1_796_800_007));
+        let w: serde_json::Value = serde_json::from_str(&node.offer_recv_waiting_json()).unwrap();
+        assert_eq!((w[0]["hash"].as_str(), w[0]["amount_msat"].as_u64(), w[0]["index"].as_u64()), (Some(h.as_str()), Some(49_000_000), Some(1_796_800_007)));
+        assert!(crate::offers_recv::load(&st).unwrap().waiting[&h].plain);
+        assert_eq!(took(&h, "")["ask_again"], true, "the helper's record could not be read: asked again");
+        assert_eq!(took(&h, &body(&h, 50_000_000, 1_000_000, Some(1_796_800_007)))["taken"], true);
+        let paid: serde_json::Value = serde_json::from_str(&node.offer_recv_paid_json(&h)).unwrap();
+        assert_eq!((paid["amount_msat"].as_u64(), paid["jit_fee_msat"].as_u64(), paid["note"].as_str()), (Some(50_000_000), Some(1_000_000), Some("two flat whites")), "what the row in RECENT reads: the invoice's amount, the fee that came out of it, the payer's note");
+        assert!(crate::offers_recv::load(&st).unwrap().waiting.is_empty());
+
+        // 2. one msat short of the invoice less its fee: sent back
+        let h = hash_of(1_796_800_008);
+        node.offer_recv_note_waiting_plain(&h, 48_999_999, Some(1_796_800_008));
+        let out = took(&h, &body(&h, 50_000_000, 1_000_000, None));
+        assert_eq!((out["sent_back"].as_bool(), out["why"].as_str()), (Some(true), Some("less than the invoice's amount arrived")));
+        assert_eq!(node.offer_recv_paid_json(&h), "");
+
+        // 3. a fee above the wallet user's limit: sent back. The limit set to 2,500 sats; then a fee within it is taken
+        let stj: serde_json::Value = serde_json::from_str(&node.offer_recv_set_jit(true, 2_500).unwrap()).unwrap();
+        assert_eq!((stj["jit_on"].as_bool(), stj["fee_limit_sats"].as_u64()), (Some(true), Some(2_500)));
+        assert_eq!(node.offer_recv_settings_json(), r#"{"fee_limit_msat":2500000,"jit_on":true}"#);
+        let h = hash_of(1_796_800_009);
+        node.offer_recv_note_waiting_plain(&h, 47_000_000, Some(1_796_800_009));
+        assert_eq!(took(&h, &body(&h, 50_000_000, 3_000_000, None))["why"], "the opening fee is above this wallet's limit");
+        let h = hash_of(1_796_800_010);
+        node.offer_recv_note_waiting_plain(&h, 47_500_000, Some(1_796_800_010));
+        assert_eq!(took(&h, &body(&h, 50_000_000, 2_500_000, None))["taken"], true, "a fee at the limit");
+
+        // 4. the switch Off: a record that states a fee is refused; a payment over the wallet's own route is not touched by it
+        node.offer_recv_set_jit(false, 0).unwrap();
+        assert_eq!(node.offer_recv_settings_json(), r#"{"fee_limit_msat":2500000,"jit_on":false}"#, "0 keeps the limit");
+        let h = hash_of(1_796_800_011);
+        node.offer_recv_note_waiting_plain(&h, 49_999_000, Some(1_796_800_011));
+        assert_eq!(took(&h, &body(&h, 50_000_000, 1_000, None))["why"], "the opening fee is above this wallet's limit");
+        let h = hash_of(1_796_800_012);
+        node.offer_recv_note_waiting(&h, 50_000_000, 1_796_800_012);
+        assert_eq!(took(&h, &body(&h, 50_000_000, 0, None))["taken"], true);
+        node.offer_recv_set_jit(true, 10_000).unwrap();
+
+        // v412 (BOLT 12 Step 3): THE STATIC INVOICE'S RECORD. This node has no usable channel with a provider: it makes
+        // no static invoice and none is due. The provider's word and the hand-over are kept in the wallet's record.
+        assert!(node.offer_recv_static().is_err(), "no channel, no static invoice");
+        assert!(!node.offer_recv_static_due(0));
+        let stv: serde_json::Value = serde_json::from_str(&node.offer_recv_state_json()).unwrap();
+        assert_eq!((stv["async"].as_bool(), stv["static_made_at"].as_u64()), (Some(false), Some(0)));
+        node.offer_recv_note_async(true);
+        assert!(crate::offers_recv::load(&st).unwrap().async_offered);
+        node.offer_recv_note_async(false);
+        assert!(!crate::offers_recv::load(&st).unwrap().async_offered);
+        node.offer_recv_static_handed("made-from|v2||s1");
+        let kept = crate::offers_recv::load(&st).unwrap();
+        assert_eq!(kept.static_made_from, "made-from|v2||s1");
+        assert!(kept.static_made_at > 1_700_000_000);
+
+        // 5. A PAYMENT OVER THE WALLET'S OWN ROUTE IS NEVER TAKEN SHORT, whatever the record says
+        let h = hash_of(1_796_800_013);
+        node.offer_recv_note_waiting(&h, 49_000_000, 1_796_800_013);
+        assert_eq!(took(&h, &body(&h, 50_000_000, 1_000_000, None))["why"], "less than the invoice's amount arrived");
+
+        // 6. noted without its entry's number (a wallet restored from its words, before its helper answered): the
+        //    number is read from the helper's record, and the secret derived for it must give the hash
+        let h = hash_of(1_796_800_014);
+        node.offer_recv_note_waiting_plain(&h, 49_000_000, None);
+        assert!(crate::offers_recv::load(&st).unwrap().waiting[&h].find);
+        assert_eq!(took(&h, "")["ask_again"], true, "no record yet");
+        assert_eq!(took(&h, &body(&h, 50_000_000, 1_000_000, Some(1_796_800_014)))["taken"], true);
+        let h = hash_of(1_796_800_015);
+        node.offer_recv_note_waiting_plain(&h, 49_000_000, None);
+        assert_eq!(took(&h, &body(&h, 50_000_000, 1_000_000, Some(1_796_800_016)))["why"], "the entry's number does not give this payment's hash", "a record that names another entry takes nothing");
+        let h = hash_of(1_796_800_017);
+        node.offer_recv_note_waiting_plain(&h, 49_000_000, None);
+        assert_eq!(took(&h, &body(&h, 50_000_000, 1_000_000, None))["why"], "no entry of this wallet is known for this payment", "a record that names no entry (a helper before 0.3.0)");
+        let h = "cd".repeat(32);
+        node.offer_recv_note_waiting_plain(&h, 49_000_000, None);
+        assert_eq!((took(&h, "")["ask_again"].as_bool(), took(&h, "")["ask_again"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(took(&h, "")["why"], "no entry of this wallet is known for this payment", "a hash that is nobody's goes back at the third ask");
+        assert!(crate::offers_recv::load(&st).unwrap().waiting.is_empty());
+
+        // 7. the helper's word: its next number is kept when it is above the wallet's own (a restored wallet)
+        node.offer_recv_note_helper(true, true, 1_796_800_500);
+        let s = crate::offers_recv::load(&st).unwrap();
+        assert_eq!((s.next_index, s.jit, s.codes), (1_796_800_500, true, true));
+        node.offer_recv_note_helper(true, false, 1_796_800_100);
+        let s = crate::offers_recv::load(&st).unwrap();
+        assert_eq!((s.next_index, s.jit), (1_796_800_500, false), "a lower number from the helper does not lower the wallet's own");
+        assert!(crate::offers_recv::helper_said());
     }
 
     // ── S71: LIJOX Subscriptions — the wiring ──────────────────────────────────────────────────────────────────────
@@ -11865,3 +13291,190 @@ async fn coop_hold_maintain(
         }
     }
 }
+
+/// BOLT 12 STEP 1 (docs/design/bolt12/step1-r2.md, sections 3–5 and 12 (B)): THE ONE READING. For an invoice every
+/// answer of `PayText` is held against the expression the send functions held before the reading was moved into one
+/// place; for the handle of an offer's invoice the answers are the open form.
+#[cfg(test)]
+mod the_one_reading_tests {
+    use super::*;
+    use crate::offers::tests::{facts, hidden, hop, invoice_for, pk, NOW};
+    use crate::storage::native_storage::MemoryStorage;
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use lightning::ln::channelmanager::RecipientOnionFields;
+    use lightning::types::payment::{PaymentHash, PaymentSecret};
+    use lightning_invoice::{Currency, InvoiceBuilder, RouteHint, RouteHintHop, RoutingFees};
+
+    /// An invoice as a payee signs it: with or without an amount, route hints, the mark that allows shards.
+    fn invoice(amount_msat: Option<u64>, hints: bool, mpp: bool, final_delta: u64) -> Bolt11Invoice {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let hint = RouteHint(vec![
+            RouteHintHop { src_node_id: pk(3), short_channel_id: 0x0102_0304_0506_0708, fees: RoutingFees { base_msat: 1_000, proportional_millionths: 250 },
+                cltv_expiry_delta: 80, htlc_minimum_msat: Some(1), htlc_maximum_msat: None },
+            RouteHintHop { src_node_id: pk(4), short_channel_id: 42, fees: RoutingFees { base_msat: 0, proportional_millionths: 0 },
+                cltv_expiry_delta: 144, htlc_minimum_msat: None, htlc_maximum_msat: Some(5_000_000) },
+        ]);
+        let b = InvoiceBuilder::new(Currency::Bitcoin)
+            .description("the one reading".to_string())
+            .duration_since_epoch(std::time::Duration::from_secs(1_790_000_000))
+            .payment_hash(sha256::Hash::hash(&[0x07u8; 32]))
+            .payment_secret(PaymentSecret([0x11; 32]))
+            .min_final_cltv_expiry_delta(final_delta)
+            .expiry_time(std::time::Duration::from_secs(900));
+        let b = if hints { b.private_route(hint.clone()).private_route(RouteHint(vec![hint.0[1].clone()])) } else { b };
+        let raw = match (amount_msat, mpp) {
+            (Some(a), true) => b.amount_milli_satoshis(a).basic_mpp().build_raw(),
+            (Some(a), false) => b.amount_milli_satoshis(a).build_raw(),
+            (None, true) => b.basic_mpp().build_raw(),
+            (None, false) => b.build_raw(),
+        }.unwrap();
+        Bolt11Invoice::from_signed(raw.sign::<_, ()>(|m| Ok(secp.sign_ecdsa_recoverable(m, &sk))).unwrap()).unwrap()
+    }
+
+    // ── the expressions the send functions held before (copied from them as they stood at engine v406) ──
+    fn old_identity(invoice: &Bolt11Invoice) -> (PaymentHash, RecipientOnionFields) {
+        if invoice.amount_milli_satoshis().is_some() {
+            let (h, o, _route_params) = payment_parameters_from_invoice(invoice).unwrap();
+            (h, o)
+        } else {
+            (PaymentHash(invoice.payment_hash().to_byte_array()), RecipientOnionFields::secret_only(*invoice.payment_secret()))
+        }
+    }
+    fn old_route_hints_json(invoice: &Bolt11Invoice) -> Vec<serde_json::Value> {
+        invoice.route_hints().iter().map(|hint| {
+            serde_json::json!({
+                "hop_hints": hint.0.iter().map(|hop| {
+                    serde_json::json!({
+                        "node_id": hex::encode(hop.src_node_id.serialize()),
+                        "chan_id": hop.short_channel_id.to_string(),
+                        "fee_base_msat": hop.fees.base_msat,
+                        "fee_proportional_millionths": hop.fees.proportional_millionths,
+                        "cltv_expiry_delta": hop.cltv_expiry_delta as u32,
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        }).collect()
+    }
+
+    #[test]
+    fn for_an_invoice_every_answer_is_the_expression_the_send_functions_held() {
+        let mut seen = 0;
+        for amount in [None, Some(1u64), Some(21_000), Some(4_493_506), Some(250_000_777)] {
+            for hints in [false, true] {
+                for mpp in [false, true] {
+                    for final_delta in [18u64, 144, 2016] {
+                        let inv = invoice(amount, hints, mpp, final_delta);
+                        for text in [inv.to_string(), format!("  {}\n", inv)] {
+                            let pay = pay_text(&text).unwrap();
+                            assert!(matches!(pay, PayText::Invoice(_)) && pay.offer().is_none());
+                            assert_eq!(pay.identity().unwrap(), old_identity(&inv));
+                            assert_eq!(pay.payment_hash_bytes(), inv.payment_hash().to_byte_array());
+                            assert_eq!(pay.amount_msat(), inv.amount_milli_satoshis());
+                            assert_eq!(pay.dest_pubkey_hex(), hex::encode(inv.recover_payee_pub_key().serialize()));
+                            assert_eq!(pay.final_cltv_delta(), inv.min_final_cltv_expiry_delta() as u32);
+                            assert_eq!(pay.route_hints_json(), old_route_hints_json(&inv));
+                            assert_eq!(pay.supports_mpp(), inv.features().map(|f| f.supports_basic_mpp()).unwrap_or(false));
+                            assert_eq!(pay.supports_mpp(), mpp);
+                            for k in [1usize, 2, 5] { assert_eq!(pay.plan_total_msat(123_456_789, k).unwrap(), 123_456_789, "a shard plan is made for the amount itself"); }
+                            // the free readers: unchanged for an invoice
+                            assert_eq!(invoice_amount_msat(&text, Some(7)).unwrap(), amount.unwrap_or(7_000));
+                            assert_eq!(offer_quote_view(&text, 5, 6), (5, 6));
+                            seen += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, 5 * 2 * 2 * 3 * 2);
+        // the hints really were there, in LND's form
+        let h = pay_text(&invoice(Some(21_000), true, false, 144).to_string()).unwrap().route_hints_json();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0]["hop_hints"][0]["chan_id"], "72623859790382856");
+        assert_eq!(h[0]["hop_hints"][0]["fee_proportional_millionths"], 250);
+        // what is no invoice and no handle is refused with the words the send functions always used
+        for not in ["", "lnbc1notaninvoice", "lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrc", "hello"] {
+            match pay_text(not) { Err(e) => assert!(e.to_string().contains("Invalid invoice"), "{not}: {e}"), Ok(_) => panic!("{not} was read") }
+        }
+    }
+
+    #[test]
+    fn for_the_handle_of_an_offers_invoice_the_answers_are_the_open_form() {
+        let id = [0x71u8; 32];
+        let h = hidden(5, 1_000, 2_500, 118, 1, u64::MAX, 2);
+        crate::offers::asks().asked(id, &facts(), 5_000_123, None, None, crate::storage::now_ms());
+        let now = crate::storage::now_ms() / 1000;
+        assert!(crate::offers::asks().invoice_back(&id, invoice_for(5_000_123, true, vec![h.clone()], now, true), Some(&pk(1))));
+        let text = crate::offers::handle_of(&id);
+        let pay = pay_text(&text).unwrap();
+        let of = pay.offer().expect("an offer's invoice").clone();
+        assert_eq!((of.payee_msat, of.must_arrive_msat), (5_000_123, 5_013_623));
+        assert_eq!(pay.identity().unwrap(), (PaymentHash([7; 32]), RecipientOnionFields::spontaneous_empty()), "the onion's own fields are empty: the hidden route carries them");
+        assert_eq!(pay.payment_hash_bytes(), [7; 32]);
+        assert_eq!(pay.amount_msat(), Some(5_013_623), "what must arrive at the hidden route's first node");
+        assert_eq!(pay.dest_pubkey_hex(), hex::encode(pk(5).serialize()), "the destination is the hidden route's first node");
+        assert_eq!(pay.final_cltv_delta(), 118 + 42);
+        assert!(pay.route_hints_json().is_empty());
+        assert!(pay.supports_mpp());
+        assert_eq!(pay.plan_total_msat(5_013_623, 3).unwrap(), crate::offers::plan_total_msat(5_000_123, 1_000, 2_500, 3).unwrap());
+        assert_eq!(pay.plan_total_msat(5_013_623, 3).unwrap(), (5_013_623u64 + 2_000 + 1_000 + 999) / 1_000 * 1_000);
+        // the free readers
+        assert_eq!(invoice_amount_msat(&text, Some(999)).unwrap(), 5_013_623, "a typed amount never rides with the handle");
+        assert_eq!(offer_quote_view(&text, 5_013_623, 1_234), (5_000_123, 1_234 + 13_500), "Review: the payee's amount; the open route's fee and the hidden route's");
+        // a handle nobody kept an invoice under
+        let e = pay_text(&crate::offers::handle_of(&[0x72; 32])).err().unwrap().to_string();
+        assert!(e.contains("offer:ask_again"), "{e}");
+        assert!(invoice_amount_msat(&crate::offers::handle_of(&[0x72; 32]), None).unwrap_err().to_string().contains("offer:ask_again"));
+        crate::offers::asks().forget(&id);
+    }
+
+    fn cfg() -> WalletConfig {
+        WalletConfig { network: "bitcoin".into(), worker_url: "http://localhost".into(), backup_auth_token: "".into(),
+            esplora_url: "http://localhost".into(), preferred_lsp_pubkey: None, route_pref: None, worker_reach: None }
+    }
+
+    #[tokio::test]
+    async fn the_hidden_end_leaves_an_invoices_route_alone_and_finishes_an_offers() {
+        let (root_key, _) = RootKey::generate(Network::Bitcoin).unwrap();
+        let storage: Arc<dyn LijStorage> = Arc::new(MemoryStorage::new());
+        let node = LijNode::new(root_key, cfg(), storage).await.unwrap();
+        let open = || Route { paths: vec![Path { hops: vec![hop(1, 111, 2_000, 80), hop(5, 555, 5_013_623, 160)], blinded_tail: None }], route_params: None };
+
+        // an invoice: not touched — the same hops, no tail, no parameters, as every send before this build
+        let mut route = open();
+        node.offer_hidden_end(&mut route, None).unwrap();
+        assert_eq!(route, open());
+
+        // an offer's invoice: the tail, the exact amounts, the true parameters
+        let id = [0x73u8; 32];
+        let h = hidden(5, 1_000, 2_500, 118, 1, u64::MAX, 2);
+        crate::offers::asks().asked(id, &facts(), 5_000_123, None, None, crate::storage::now_ms());
+        crate::offers::asks().invoice_back(&id, invoice_for(5_000_123, true, vec![h.clone()], crate::storage::now_ms() / 1000, true), Some(&pk(1)));
+        let pay = pay_text(&crate::offers::handle_of(&id)).unwrap();
+        let mut route = open();
+        node.offer_hidden_end(&mut route, pay.offer()).unwrap();
+        let tail = route.paths[0].blinded_tail.as_ref().expect("the hidden end is on");
+        assert_eq!((tail.final_value_msat, tail.excess_final_cltv_expiry_delta), (5_000_123, 42));
+        assert_eq!((route.paths[0].hops[1].fee_msat, route.paths[0].hops[1].cltv_expiry_delta), (13_500, 160));
+        assert_eq!(route.paths[0].hops[0], hop(1, 111, 2_000, 80), "the wallet's own hop is as the send code made it");
+        assert_eq!(route.get_total_amount(), 5_000_123);
+        let params = route.route_params.as_ref().expect("handed over with its parameters");
+        assert_eq!(params.final_value_msat, 5_000_123);
+        assert!(matches!(&params.payment_params.payee, lightning::routing::router::Payee::Blinded { route_hints, .. } if route_hints == &vec![h.clone()]));
+
+        // a route that hands too little: refused, and the route is as it was
+        let short = || Route { paths: vec![Path { hops: vec![hop(1, 111, 2_000, 80), hop(5, 555, 5_013_622, 160)], blinded_tail: None }], route_params: None };
+        let mut route = short();
+        assert!(node.offer_hidden_end(&mut route, pay.offer()).unwrap_err().starts_with("route_hands_too_little:"));
+        assert_eq!(route, short());
+
+        // the guard against a second send for one payment hash reads the handle, and an invoice, as before
+        assert_eq!(node.pending_payment_for_bolt11(&crate::offers::handle_of(&id)), None, "nothing is on its way");
+        assert_eq!(node.pending_payment_for_bolt11(&crate::offers::handle_of(&[0x74; 32])), None);
+        assert_eq!(node.pending_payment_for_bolt11(&invoice(Some(21_000), false, false, 144).to_string()), None);
+        assert_eq!(node.pending_payment_for_bolt11("not an invoice"), None);
+        crate::offers::asks().forget(&id);
+    }
+}
+

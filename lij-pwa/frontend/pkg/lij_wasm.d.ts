@@ -104,6 +104,20 @@ export class LijWalletHandle {
      */
     black_start_merge_plan_json(held_json: string): string;
     /**
+     * v404 (the public key review, finding 8): the write word this wallet's Black start kit carries to ONE holder —
+     * node::black_start_write_word. `holder_pubkey_hex`: that holder's node public key. Read-only; nothing is stored.
+     */
+    black_start_write_word(holder_pubkey_hex: string): string;
+    /**
+     * Stage 0: each channel's facts for a hidden route through the provider.
+     */
+    bolt12_stage0_channels_json(): string;
+    /**
+     * Stage 0: the record of onion messages out and in, and whether the test switch was on at this start. With the
+     * wallet busy the record alone is given (it is its own; it needs no lock).
+     */
+    bolt12_stage0_log_json(): string;
+    /**
      * v166 (#29-4b): RBF-replace one of OUR pending on-chain sends at a
      * higher fee. Same inputs, same destination; the delta comes out of the
      * change. The engine enforces BIP-125 economics and answers with
@@ -848,6 +862,94 @@ export class LijWalletHandle {
      * The Dials: JSON {"per_payment_sats","per_day_sats","connection_days","request_ttl_secs"}.
      */
     nwc_set_limits(req: string): string;
+    /**
+     * Ask an offer for its invoice; the request's id. A refusal reads "offer:<code>"; nothing was sent.
+     */
+    offer_ask(text: string, amount_msat: number, quantity: number, note: string): string;
+    /**
+     * D8 — ASK AN OFFER OF A WALLET AT THIS WALLET'S OWN PROVIDER, inside the Lightning connection. Resolves with the
+     * request's id when the provider answered there (an invoice, checked and kept for Review — or a refusal in the
+     * payee's words; `offer_state` says which), and with "" when this offer is not such a case or the provider gave no
+     * answer there: the page then asks by onion message (`offer_ask`). Rejects with "offer:<code>" as `offer_ask` does.
+     */
+    offer_ask_inside(text: string, amount_msat: number, quantity: number, note: string): Promise<any>;
+    /**
+     * What an offer says (JSON): payable or why not, description, issuer, amount, expiry, the first node(s).
+     */
+    offer_facts(text: string): string;
+    /**
+     * v413 (BOLT 12 Step 3, the paying side): CANCEL A PAYMENT THAT IS HELD AT THIS WALLET'S PROVIDER. The provider
+     * takes the payment hash off its list and, when the payment is there, sends it back to this wallet. Resolves with
+     * the provider's answer (`{"ok":true,"state":"cancelled" | "not_held" | "let_go"}` — "let_go": it has already gone
+     * on to the payee and cannot be called back). Rejects when the provider does not answer.
+     */
+    offer_hold_cancel(payment_hash: string): Promise<any>;
+    /**
+     * v413: what this wallet's provider says of a payment it holds for this wallet (`{"state":"listed" | "held" |
+     * "let_go" | "cancelled" | "ran_out" | "refused" | "unknown", "blocks_left":n, …}`), for the row's own page.
+     */
+    offer_hold_state(payment_hash: string): Promise<any>;
+    /**
+     * v410 (F2): is this code one this wallet made? False while the wallet is busy.
+     */
+    offer_is_mine(text: string): boolean;
+    /**
+     * BOLT 12 Step 1, 1b: BEFORE AN OFFER IS ASKED — is the provider connected to the offer's first node? Asks the
+     * provider for its peers that take onion messages (`lijox.onion_peers`, inside the Lightning connection) and,
+     * when the first node is not among them, asks it ONCE to connect to that node (`lijox.onion_connect`), then
+     * looks again. Resolves to JSON: `{"served":false}` when the provider in use has no such method (an adapter
+     * before 0.149.0 — the ask then goes ahead as in Stage 0), else lij-core's `offer_reach_json` answer with
+     * `"served":true`, `"connect_tried"` and, when a call failed, `"error"`. The wallet's lock is held only while
+     * the answers are read.
+     */
+    offer_reach(text: string): Promise<any>;
+    /**
+     * v410 (step2a-r6.md): this wallet's code for an amount (msat; 0: the payer chooses) and a memo. Nothing is asked
+     * of anyone; the same inputs give the same code. Errors: `offer_recv: no_offer` (no first code yet), and the
+     * reasons the wallet cannot have a code at all.
+     */
+    offer_recv_code(amount_msat: number, memo: string): string;
+    /**
+     * What was issued for a payment taken on this wallet's offer — `{"amount_msat","note"}` — or "" (also when the
+     * wallet is busy this instant).
+     */
+    offer_recv_paid(hash_hex: string): string;
+    /**
+     * v411 (Step 2b, D12): THE WALLET USER'S SWITCH "A payment to my multiple use invoice may open a new channel" and
+     * their limit for the opening fee in sats (0 keeps the limit). Kept in the wallet; the next `offer_recv_sync`
+     * hands them to the provider's helper. Resolves to the state (as `offer_recv_state`).
+     */
+    offer_recv_set_jit(on: boolean, fee_limit_sats: number): string;
+    /**
+     * THE AMOUNT CHECK of each payment that waits on this wallet's offer: the helper's record for its hash is asked
+     * (lijox.offer_issued) and the engine takes the payment or sends it back (offer_recv_take). Resolves with
+     * `[{"hash", "taken"|"ask_again"|"sent_back": true, …}]` — empty when nothing waits.
+     */
+    offer_recv_settle(): Promise<any>;
+    /**
+     * Where this wallet's own offer stands (JSON): can / why / offer / stock_is_current / waiting. Asks nobody.
+     */
+    offer_recv_state(): string;
+    /**
+     * KEEP THE PROVIDER'S HELPER SUPPLIED. In order: can this wallet have such a code (a usable channel, a provider
+     * that passes onion messages and serves the calls) — else nothing is asked; what the helper holds for this wallet;
+     * this wallet's offer (its own kept one; else the helper's when it is this wallet's — a restored wallet; else a
+     * new one, registered with a full stock); the stock made again when what it was made from changed, or topped up
+     * when fewer than 20 entries are free. Resolves with the state (as `offer_recv_state`) plus `synced` and, when
+     * something stood in the way, `error`.
+     * `make` false: when neither this wallet nor the helper holds an offer of this wallet's, NOTHING is made or handed
+     * over (the wallet's user has not asked for such a code yet); true: the offer is made then.
+     */
+    offer_recv_sync(make: boolean): Promise<any>;
+    /**
+     * Is a payment waiting for its amount check? One atomic read — the page's tick asks this and nothing else while
+     * nothing waits.
+     */
+    offer_recv_waits(): boolean;
+    /**
+     * Where a request stands (JSON): asked / invoice (with its facts) / refused (with the payee's words) / no_answer.
+     */
+    offer_state(id_hex: string): string;
     onchain_history(): Promise<any>;
     /**
      * v281 (S50, coin control): the exact Max at this fee rate — what a one-output send
@@ -1720,8 +1822,6 @@ export function psbt_probe(mnemonic: string, psbt_hex: string): string;
  */
 export function pubkey_from_mnemonic(mnemonic: string, network: string): string;
 
-export function pull_backup(worker_url: string, auth_token: string, pubkey_hex: string): Promise<string>;
-
 export function push_backup(worker_url: string, auth_token: string, blob_json: string): Promise<void>;
 
 export function register_lsp(worker_url: string, registration_json: string): Promise<void>;
@@ -1873,6 +1973,9 @@ export interface InitOutput {
     readonly lijwallethandle_black_start_fingerprint_json: (a: number) => [number, number, number, number];
     readonly lijwallethandle_black_start_identity_json: (a: number) => [number, number, number, number];
     readonly lijwallethandle_black_start_merge_plan_json: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_black_start_write_word: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_bolt12_stage0_channels_json: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_bolt12_stage0_log_json: (a: number) => [number, number];
     readonly lijwallethandle_bump_onchain_send: (a: number, b: number, c: number, d: number) => any;
     readonly lijwallethandle_chain_events_json: (a: number, b: number) => [number, number, number, number];
     readonly lijwallethandle_channel_state_file_build_json: (a: number, b: number) => [number, number, number, number];
@@ -1999,6 +2102,21 @@ export interface InitOutput {
     readonly lijwallethandle_nwc_record_paid: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_nwc_reply: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_nwc_set_limits: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_offer_ask: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly lijwallethandle_offer_ask_inside: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => any;
+    readonly lijwallethandle_offer_facts: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_offer_hold_cancel: (a: number, b: number, c: number) => any;
+    readonly lijwallethandle_offer_hold_state: (a: number, b: number, c: number) => any;
+    readonly lijwallethandle_offer_is_mine: (a: number, b: number, c: number) => number;
+    readonly lijwallethandle_offer_reach: (a: number, b: number, c: number) => any;
+    readonly lijwallethandle_offer_recv_code: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly lijwallethandle_offer_recv_paid: (a: number, b: number, c: number) => [number, number];
+    readonly lijwallethandle_offer_recv_set_jit: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_offer_recv_settle: (a: number) => any;
+    readonly lijwallethandle_offer_recv_state: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_offer_recv_sync: (a: number, b: number) => any;
+    readonly lijwallethandle_offer_recv_waits: (a: number) => number;
+    readonly lijwallethandle_offer_state: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_onchain_history: (a: number) => any;
     readonly lijwallethandle_onchain_max: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly lijwallethandle_onchain_multi_quote: (a: number, b: number, c: number) => [number, number, number, number];
@@ -2123,7 +2241,6 @@ export interface InitOutput {
     readonly lsps2_get_info: (a: number, b: number, c: number, d: number) => any;
     readonly psbt_probe: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly pubkey_from_mnemonic: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-    readonly pull_backup: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly push_backup: (a: number, b: number, c: number, d: number, e: number, f: number) => any;
     readonly register_lsp: (a: number, b: number, c: number, d: number) => any;
     readonly registry_list_check: (a: number, b: number, c: number, d: number) => [number, number];
@@ -2155,8 +2272,8 @@ export interface InitOutput {
     readonly wasm_bindgen__convert__closures_____invoke__h4e6bce1ec0492195: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_307: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_323: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

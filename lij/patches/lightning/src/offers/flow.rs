@@ -101,6 +101,10 @@ where
 	pending_async_payments_messages: Mutex<Vec<(AsyncPaymentsMessage, MessageSendInstructions)>>,
 	async_receive_offer_cache: Mutex<AsyncReceiveOfferCache>,
 
+	/// LiJ (BOLT 12 Step 3, way 2): the signing public keys of this wallet's own multiple use invoices, told by
+	/// the wallet at each start ([`Self::lij_set_own_offer_keys`]). Empty: the library's own check alone decides.
+	lij_own_offer_keys: Mutex<Vec<PublicKey>>,
+
 	#[cfg(feature = "dnssec")]
 	pub(crate) hrn_resolver: OMNameResolver,
 	#[cfg(feature = "dnssec")]
@@ -143,6 +147,7 @@ where
 			pending_dns_onion_messages: Mutex::new(Vec::new()),
 
 			async_receive_offer_cache: Mutex::new(AsyncReceiveOfferCache::new()),
+			lij_own_offer_keys: Mutex::new(Vec::new()),
 
 			logger,
 		}
@@ -377,6 +382,87 @@ where
 			entropy_source,
 			usable_channels,
 			amount_msats,
+			payment_secret,
+			payment_context,
+			relative_expiry_seconds,
+		)
+	}
+
+	/// LiJ (engine v409, BOLT 12 Step 2a — docs/design/bolt12/step2a-r3.md, 5.1): the hidden payment routes to
+	/// this node for a payment secret the caller made (`create_inbound_payment_for_hash`), and the block number
+	/// written into the routes' own data after which they take no payment. ADDED beside the private maker, which
+	/// it calls; no existing line is changed. The routes are those the maker builds for an invoice.
+	pub fn lij_create_blinded_payment_paths<ES: Deref, R: Deref>(
+		&self, router: &R, entropy_source: ES, usable_channels: Vec<ChannelDetails>,
+		amount_msats: Option<u64>, payment_secret: PaymentSecret, payment_context: PaymentContext,
+		relative_expiry_seconds: u32,
+	) -> Result<(Vec<BlindedPaymentPath>, u32), ()>
+	where
+		ES::Target: EntropySource,
+		R::Target: Router,
+	{
+		// the private maker's own arithmetic for `max_cltv_expiry`, read a moment before it (a block that arrives
+		// in between makes this number one LOWER than the routes' — the safe side for whoever is told it)
+		const SECONDS_PER_BLOCK: u32 = 9 * 60;
+		let last_block = core::cmp::max(relative_expiry_seconds / SECONDS_PER_BLOCK, CLTV_FAR_FAR_AWAY)
+			.saturating_add(LATENCY_GRACE_PERIOD_BLOCKS)
+			.saturating_add(self.best_block.read().unwrap().height);
+		let paths = self.create_blinded_payment_paths(
+			router,
+			entropy_source,
+			usable_channels,
+			amount_msats,
+			payment_secret,
+			payment_context,
+			relative_expiry_seconds,
+		)?;
+		Ok((paths, last_block))
+	}
+
+	/// LiJ (BOLT 12 Step 3, way 2 — docs/design/bolt12/step3-r3.md, 2): the signing public keys of this wallet's
+	/// own multiple use invoices. ADDED.
+	pub fn lij_set_own_offer_keys(&self, keys: Vec<PublicKey>) {
+		*self.lij_own_offer_keys.lock().unwrap() = keys;
+	}
+
+	/// LiJ (way 2): a payer's request, taken out of an async payment, as a verified one when it names an offer
+	/// with one of this wallet's own signing keys. `None` when no key is set or none matches. ADDED.
+	pub(crate) fn lij_verify_own_offer_request(
+		&self, invoice_request: InvoiceRequest,
+	) -> Option<VerifiedInvoiceRequest> {
+		let keys = self.lij_own_offer_keys.lock().unwrap().clone();
+		if keys.is_empty() {
+			return None;
+		}
+		invoice_request.lij_verify_as_own(&keys).ok()
+	}
+
+	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 2): the hidden payment routes of a STATIC invoice of this node — the
+	/// payment address value that fits any payment hash (`create_for_spontaneous_payment`, as
+	/// [`Self::create_static_invoice_builder`] makes it) and the routes whose own data say "async". ADDED beside
+	/// the private makers, which it calls; no existing line is changed.
+	pub fn lij_async_payment_paths<ES: Deref, R: Deref>(
+		&self, router: &R, entropy_source: ES, usable_channels: Vec<ChannelDetails>,
+		offer_nonce: Nonce, relative_expiry_seconds: u32,
+	) -> Result<Vec<BlindedPaymentPath>, ()>
+	where
+		ES::Target: EntropySource,
+		R::Target: Router,
+	{
+		let payment_secret = inbound_payment::create_for_spontaneous_payment(
+			&self.inbound_payment_key,
+			None,
+			relative_expiry_seconds,
+			self.duration_since_epoch().as_secs(),
+			None,
+		)?;
+		let payment_context =
+			PaymentContext::AsyncBolt12Offer(AsyncBolt12OfferContext { offer_nonce });
+		self.create_blinded_payment_paths(
+			router,
+			entropy_source,
+			usable_channels,
+			None,
 			payment_secret,
 			payment_context,
 			relative_expiry_seconds,

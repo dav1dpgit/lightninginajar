@@ -143,7 +143,7 @@ pub type LijPeerManagerType = PeerManager<
     LijSocketDescriptor,
     Arc<LijChannelManager>,              // CMH
     Arc<IgnoringMessageHandler>,         // RMH
-    Arc<IgnoringMessageHandler>,         // OMH
+    Arc<crate::offers_stage0::OnionSlot<Arc<crate::node::LijOnionMessenger>>>, // OMH — v405, BOLT 12 STAGE 0: the onion messenger behind its switch; "ignore" (as to v404) unless the BOLT 12 test switch is on
     DynLogger,                           // L
     Arc<CooperativeChainHandler>,        // Custom (was IgnoringMessageHandler before step 4b)
     Arc<KeysManager>,                    // NS
@@ -160,18 +160,19 @@ pub type LijPeerManagerType = PeerManager<
 pub fn build_message_handler(
     channel_manager: Arc<LijChannelManager>,
     ignoring: Arc<IgnoringMessageHandler>,
+    onion_messenger: Arc<crate::offers_stage0::OnionSlot<Arc<crate::node::LijOnionMessenger>>>,   // v405, BOLT 12 STAGE 0
     cooperative_chain: Arc<CooperativeChainHandler>,
 ) -> MessageHandler<
     Arc<LijChannelManager>,
     Arc<IgnoringMessageHandler>,
-    Arc<IgnoringMessageHandler>,
+    Arc<crate::offers_stage0::OnionSlot<Arc<crate::node::LijOnionMessenger>>>,
     Arc<CooperativeChainHandler>,
     Arc<IgnoringMessageHandler>,
 > {
     MessageHandler {
         chan_handler: channel_manager,
         route_handler: Arc::clone(&ignoring),
-        onion_message_handler: Arc::clone(&ignoring),
+        onion_message_handler: onion_messenger,
         custom_message_handler: cooperative_chain,
         send_only_message_handler: ignoring,   // 0.2
     }

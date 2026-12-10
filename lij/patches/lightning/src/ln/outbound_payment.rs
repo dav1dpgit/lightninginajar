@@ -1536,6 +1536,69 @@ impl OutboundPayments {
 		Ok(())
 	}
 
+	/// LiJ (BOLT 12 Step 3 — docs/design/bolt12/step3-r3.md, 3): the twin of
+	/// `send_payment_for_non_bolt12_invoice` for a payment on a STATIC invoice sent over a route the caller built.
+	/// The payment carries the secret its payer picked and the payer's invoice request, which the receiving library
+	/// needs (channelmanager.rs, the `AsyncBolt12Offer` arm). ADDED beside the function it copies; the only
+	/// differences are the two `Some(..)` handed to `find_initial_route` and `pay_route_internal`. No existing line
+	/// is changed.
+	#[rustfmt::skip]
+	pub(super) fn lij_send_async_payment<R: Deref, NS: Deref, ES: Deref, IH, SP, L: Deref>(
+		&self, payment_id: PaymentId, payment_hash: PaymentHash, recipient_onion: RecipientOnionFields,
+		keysend_preimage: PaymentPreimage, invoice_request: &InvoiceRequest, retry_strategy: Retry,
+		mut route_params: RouteParameters, router: &R, first_hops: Vec<ChannelDetails>, inflight_htlcs: IH,
+		entropy_source: &ES, node_signer: &NS, best_block_height: u32,
+		pending_events: &Mutex<VecDeque<(events::Event, Option<EventCompletionAction>)>>, send_payment_along_path: SP,
+		logger: &WithContext<L>,
+	) -> Result<(), RetryableSendFailure>
+	where
+		R::Target: Router,
+		ES::Target: EntropySource,
+		NS::Target: NodeSigner,
+		L::Target: Logger,
+		IH: Fn() -> InFlightHtlcs,
+		SP: Fn(SendAlongPathArgs) -> Result<(), APIError>,
+	{
+		let route = self.find_initial_route(
+			payment_id, payment_hash, &recipient_onion, Some(keysend_preimage), Some(invoice_request),
+			&mut route_params, router, &first_hops, &inflight_htlcs, node_signer, best_block_height, logger,
+		)?;
+
+		let onion_session_privs = self.add_new_pending_payment(payment_hash,
+			recipient_onion.clone(), payment_id, Some(keysend_preimage), &route, Some(retry_strategy),
+			Some(route_params.payment_params.clone()), entropy_source, best_block_height, None)
+			.map_err(|_| {
+				log_error!(logger, "Payment with id {} is already pending. New payment had payment hash {}",
+					payment_id, payment_hash);
+				RetryableSendFailure::DuplicatePayment
+			})?;
+
+		let res = self.pay_route_internal(&route, payment_hash, &recipient_onion,
+			Some(keysend_preimage), Some(invoice_request), None, payment_id, None, &onion_session_privs, false,
+			node_signer, best_block_height, &send_payment_along_path);
+		log_info!(logger, "Sending the payment on a static invoice with id {} and hash {} returned {:?}",
+			payment_id, payment_hash, res);
+		if let Err(e) = res {
+			self.handle_pay_route_err(
+				e, payment_id, payment_hash, route, route_params, onion_session_privs, router, first_hops,
+				&inflight_htlcs, entropy_source, node_signer, best_block_height, pending_events,
+				&send_payment_along_path, logger,
+			);
+		}
+		Ok(())
+	}
+
+	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 3): the invoice request the library made for the ask `payment_id`, while
+	/// that ask still waits for its invoice. Read only. ADDED.
+	pub(super) fn lij_invoice_request_of(&self, payment_id: PaymentId) -> Option<InvoiceRequest> {
+		match self.pending_outbound_payments.lock().unwrap().get(&payment_id) {
+			Some(PendingOutboundPayment::AwaitingInvoice {
+				retryable_invoice_request: Some(request), ..
+			}) => Some(request.invoice_request.clone()),
+			_ => None,
+		}
+	}
+
 	#[rustfmt::skip]
 	fn find_route_and_send_payment<R: Deref, NS: Deref, ES: Deref, IH, SP, L: Deref>(
 		&self, payment_hash: PaymentHash, payment_id: PaymentId, route_params: RouteParameters,

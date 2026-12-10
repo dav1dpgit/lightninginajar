@@ -624,6 +624,23 @@ pub struct VerifiedInvoiceRequest {
 	pub keys: Option<Keypair>,
 }
 
+impl InvoiceRequest {
+	/// LiJ (BOLT 12 Step 3, way 2 — DP 2026-12-09 17:49 "Way 2 sounds good"; docs/design/bolt12/step3-r3.md, 2):
+	/// this request as a VERIFIED one when the offer it names carries one of `own_keys` as its signing public key.
+	/// A LiJ wallet's multiple use invoice is signed by a key the wallet makes from its 12 words, not by one the
+	/// library can recompute, so `verify_using_recipient_data` refuses a request for it. ADDED; no existing line is
+	/// changed. `keys` is `None`: nothing is signed with the result — it names the offer and the request's fields.
+	pub(crate) fn lij_verify_as_own(self, own_keys: &[PublicKey]) -> Result<VerifiedInvoiceRequest, ()> {
+		match self.contents.inner.offer.issuer_signing_pubkey() {
+			Some(key) if own_keys.contains(&key) => {
+				let offer_id = OfferId::from_valid_bolt12_tlv_stream(&self.bytes);
+				Ok(VerifiedInvoiceRequest { offer_id, inner: self, keys: None })
+			},
+			_ => Err(()),
+		}
+	}
+}
+
 /// The contents of an [`InvoiceRequest`], which may be shared with an [`Bolt12Invoice`].
 ///
 /// [`Bolt12Invoice`]: crate::offers::invoice::Bolt12Invoice

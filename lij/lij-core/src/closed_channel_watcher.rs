@@ -40,7 +40,7 @@ use bitcoin::{
 use crate::{
     closed_channel_log::{ClosedChannelLog, ClosedChannelRecord, CloseKind},
     error::{LijError, LijResult},
-    independent::IndependentClient,
+    independent::{EsploraTx, IndependentClient},
     key::RootKey,
 };
 
@@ -80,12 +80,17 @@ struct PollState {
 )]
 pub struct ClosedChannelWatcher {
     poll_state: Arc<Mutex<HashMap<String, PollState>>>,
+    /// v407: confirmed transactions that spend an output of a close and were read and found NOT to be this wallet's
+    /// sweep (the provider moving its own output, say). Kept while the wallet runs so each is read once, not every
+    /// minute. A confirmed transaction does not change, so the answer does not either.
+    not_our_sweep: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl ClosedChannelWatcher {
     pub fn new() -> Self {
         Self {
             poll_state: Arc::new(Mutex::new(HashMap::new())),
+            not_our_sweep: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -272,28 +277,13 @@ impl ClosedChannelWatcher {
         let final_destination = matched_address
             .unwrap_or_else(|| "unmatched - check on-chain".to_string());
 
-        // S45: when our own commitment closed the channel, follow its timelocked
-        // output to the sweep that landed the money — the output(s) that match
-        // none of our addresses are the to_local / HTLC scripts; their spender
-        // paying one of our addresses is the sweep.
-        let mut sweep_txid: Option<String> = None;
-        if ours_commitment {
-            if let Ok(spends) = independent.fetch_tx_outspends(&spending_txid).await {
-                for (i, vout) in spending_tx.vouts.iter().enumerate() {
-                    if address_table.match_script(&vout.scriptpubkey, network).is_some() {
-                        continue;
-                    }
-                    if let Some(sp) = spends.get(i) {
-                        if sp.spent {
-                            if let Some(t) = sp.txid.as_ref() {
-                                sweep_txid = Some(t.clone());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // v407: the sweep is NOT looked for here any more. Until v406 this place took, when the wallet's own
+        // transaction had closed the channel, the first output of it that matches none of the wallet's addresses AND
+        // is spent, and recorded its spender as "the sweep". At this moment — the close just confirmed — the wallet's
+        // own output cannot have been spent (it waits its blocks), so a spent output here is somebody else's: on
+        // 2026-12-07 a field record carried the provider's transaction, moving the provider's own output, as this
+        // wallet's sweep, while the wallet's own output stood unspent. resolve_sweeps (below) finds the sweep by
+        // one rule and puts such a record right.
 
         log.update_by_channel_id(&record.channel_id_hex, |r| {
             r.closing_txid_hex = Some(spending_txid.clone());
@@ -308,18 +298,88 @@ impl ClosedChannelWatcher {
                     r.reason_description
                 );
             }
-            if sweep_txid.is_some() && r.sweep_txid_hex.is_none() {
-                r.sweep_txid_hex = sweep_txid.clone();
-            }
         })?;
 
         log::info!(
-            "closed_channel_watcher: {} {} → closing_txid={} confirmed={} ours_commitment={} sweep={} dest={}",
+            "closed_channel_watcher: {} {} → closing_txid={} confirmed={} ours_commitment={} dest={}",
             if confirmed { "resolved" } else { "pending" },
-            record.channel_id_hex, spending_txid, confirmed, ours_commitment,
-            sweep_txid.as_deref().unwrap_or("-"), final_destination
+            record.channel_id_hex, spending_txid, confirmed, ours_commitment, final_destination
         );
 
+        Ok(())
+    }
+
+    /// v407 (S76, DP 2026-12-08 "the wrong sweepID fix—do that in the next engine build"): THE SWEEP OF A CLOSE, BY
+    /// ONE RULE. Looks at every record `sweep_look_wanted` names: reads the closing transaction and what spent its
+    /// outputs, reads each confirmed spender once, and lets `look_for_sweep` answer. A sweep found is recorded; a
+    /// recorded id that the rule does not bear out is taken away (and found again, rightly, when the real sweep
+    /// confirms). A failed read leaves the record as it is for the next minute.
+    pub async fn resolve_sweeps(
+        &self,
+        log: ClosedChannelLog,
+        independent: Arc<IndependentClient>,
+        root_key: &RootKey,
+        network: Network,
+        current_counter: u32,
+    ) -> LijResult<()> {
+        let records = log.list()?;
+        if !records.iter().any(|r| r.closing_txid_hex.is_some() && matches!(r.kind, CloseKind::Force)
+            && (r.sweep_txid_hex.is_none() || r.sweep_rule_ver != Some(crate::closed_channel_log::SWEEP_RULE_VER))) {
+            return Ok(());   // nothing that could want a look: no keys derived, nothing asked
+        }
+        let table = build_address_table(&root_key.shutdown_xpriv()?, &root_key.static_remotekey_xpriv()?, current_counter, network)?;
+        for r in records.iter().filter(|r| sweep_look_wanted(r, &table)) {
+            let closing_txid = match r.closing_txid_hex.as_deref() { Some(t) => t.to_string(), None => continue };
+            let short = &r.channel_id_hex[..16.min(r.channel_id_hex.len())];
+            // a record with an id from before the rule, whose close paid the wallet's on-chain address directly:
+            // there is no sweep, so the id is not one (it was the wallet user's own later spend of that coin)
+            if !sweep_expected(r, &table) {
+                let _ = log.update_by_channel_id(&r.channel_id_hex, |rec| {
+                    rec.sweep_txid_hex = None;
+                    rec.sweep_rule_ver = Some(crate::closed_channel_log::SWEEP_RULE_VER);
+                });
+                log::info!("closed_channel_watcher: v407 {} — the close paid this wallet's on-chain address directly; the recorded sweep id {} taken away", short, r.sweep_txid_hex.as_deref().unwrap_or("-"));
+                continue;
+            }
+            let closing = match independent.fetch_tx(&closing_txid).await { Ok(t) => t, Err(_) => continue };
+            let outspends = match independent.fetch_tx_outspends(&closing_txid).await { Ok(o) => o, Err(_) => continue };
+            let mut spenders: HashMap<String, EsploraTx> = HashMap::new();
+            let mut answer = SweepLook::NotYet;
+            let mut read_failed = false;
+            for _round in 0..2 {
+                let not_ours = self.not_our_sweep.lock().unwrap().clone();
+                answer = look_for_sweep(&closing, &outspends, &spenders, &not_ours, &table);
+                let to_read = match &answer { SweepLook::Read(v) => v.clone(), _ => break };
+                for txid in to_read {
+                    match independent.fetch_tx(&txid).await {
+                        Ok(tx) => {
+                            if !pays_onchain_address(&tx, &table) { self.not_our_sweep.lock().unwrap().insert(txid.clone()); }
+                            spenders.insert(txid, tx);
+                        }
+                        Err(_) => { read_failed = true; }
+                    }
+                }
+                if read_failed { break; }
+            }
+            if read_failed || matches!(answer, SweepLook::Read(_)) { continue; }   // the next minute asks again
+            match sweep_change(r, &answer) {
+                SweepChange::Record(txid) => {
+                    let _ = log.update_by_channel_id(&r.channel_id_hex, |rec| {
+                        rec.sweep_txid_hex = Some(txid.clone());
+                        rec.sweep_rule_ver = Some(crate::closed_channel_log::SWEEP_RULE_VER);
+                    });
+                    log::info!("closed_channel_watcher: v407 {} sweep_txid={} (was {})", short, txid, r.sweep_txid_hex.as_deref().unwrap_or("-"));
+                }
+                SweepChange::TakeAway => {
+                    let _ = log.update_by_channel_id(&r.channel_id_hex, |rec| {
+                        rec.sweep_txid_hex = None;
+                        rec.sweep_rule_ver = Some(crate::closed_channel_log::SWEEP_RULE_VER);
+                    });
+                    log::info!("closed_channel_watcher: v407 {} — the recorded sweep id {} is not this wallet's sweep; taken away", short, r.sweep_txid_hex.as_deref().unwrap_or("-"));
+                }
+                SweepChange::Nothing => {}
+            }
+        }
         Ok(())
     }
 
@@ -377,11 +437,116 @@ impl Default for ClosedChannelWatcher {
 struct AddressTable {
     /// Map from script pubkey hex (40 hex chars: OP_0 + 20-byte hash) to address.
     by_script_hex: HashMap<String, String>,
+    /// v407: the scripts, and the addresses, of the wallet's on-chain balance itself — m/84'/coin'/0'/0/n, where a
+    /// cooperative close, a pinned channel's close by the provider AND every sweep pay. An output on one of these has
+    /// arrived; an output on anything else (the m/525 forms, the wallet's own timelocked script) still needs a sweep.
+    onchain_script_hex: std::collections::HashSet<String>,
+    onchain_address: std::collections::HashSet<String>,
 }
 
 impl AddressTable {
     fn match_script(&self, script_hex: &str, _network: Network) -> Option<String> {
         self.by_script_hex.get(script_hex).cloned()
+    }
+    /// v407: is this script an address of the wallet's on-chain balance (m/84)?
+    fn is_onchain_script(&self, script_hex: &str) -> bool {
+        self.onchain_script_hex.contains(script_hex)
+    }
+    /// v407: is this address one of the wallet's on-chain balance (m/84)?
+    fn is_onchain_address(&self, address: &str) -> bool {
+        self.onchain_address.contains(address)
+    }
+}
+
+// ── v407: the sweep of a close, by one rule ─────────────────────────────────
+
+/// v407: THE RULE. A transaction is this wallet's sweep of a close when BOTH hold:
+///   (a) it is CONFIRMED and spends an output of the closing transaction that is NOT an address of the wallet's
+///       on-chain balance — an output that had not arrived yet: the wallet's own timelocked script (its own
+///       transaction closed the channel) or an m/525 form (the provider's transaction, a channel that is not pinned);
+///   (b) it PAYS an address of the wallet's on-chain balance — the only place the wallet's sweeper pays.
+/// (a) alone was the rule until v406 and takes the provider's move of its own output for the sweep; an output that
+/// already sits on the wallet's on-chain address was the old second walker's, and takes the wallet user's own later
+/// spend of that coin for it.
+///
+/// What one look says:
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SweepLook {
+    /// this confirmed transaction is the wallet's sweep
+    Found(String),
+    /// these confirmed spenders have to be read before the rule can answer
+    Read(Vec<String>),
+    /// no confirmed transaction that spends such an output is the wallet's sweep (yet)
+    NotYet,
+}
+
+/// v407: does this transaction pay an address of the wallet's on-chain balance?
+fn pays_onchain_address(tx: &EsploraTx, table: &AddressTable) -> bool {
+    tx.vouts.iter().any(|v| table.is_onchain_script(&v.scriptpubkey))
+}
+
+/// v407: one look at a close — the closing transaction, what spent each of its outputs, the spenders read so far,
+/// and the spenders known not to be this wallet's. No reading is done here.
+pub(crate) fn look_for_sweep(
+    closing: &EsploraTx,
+    outspends: &[crate::independent::EsploraOutspend],
+    spenders: &HashMap<String, EsploraTx>,
+    not_ours: &std::collections::HashSet<String>,
+    table: &AddressTable,
+) -> SweepLook {
+    let mut to_read: Vec<String> = Vec::new();
+    for (i, vout) in closing.vouts.iter().enumerate() {
+        if table.is_onchain_script(&vout.scriptpubkey) { continue; }   // arrived with the close: its spender is no sweep
+        let sp = match outspends.get(i) { Some(s) => s, None => continue };
+        if !sp.spent || !sp.status.as_ref().map(|st| st.confirmed).unwrap_or(false) { continue; }   // unspent, or not in a block yet
+        let txid = match sp.txid.as_ref() { Some(t) => t, None => continue };
+        if not_ours.contains(txid) { continue; }
+        match spenders.get(txid) {
+            Some(tx) if pays_onchain_address(tx, table) => return SweepLook::Found(txid.clone()),
+            Some(_) => {}   // read, and it pays no address of ours
+            None => { if !to_read.contains(txid) { to_read.push(txid.clone()); } }
+        }
+    }
+    if to_read.is_empty() { SweepLook::NotYet } else { SweepLook::Read(to_read) }
+}
+
+/// v407: can this close have a sweep at all? Yes when the wallet's own transaction closed the channel (its output is
+/// a timelocked script the sweeper moves), and when the provider's transaction paid an m/525 form (a channel that is
+/// not pinned). No when the close paid the wallet's on-chain address directly — the record's destination is one.
+/// A destination that is no address of the wallet's (the "unmatched" mark) is the wallet's own transaction.
+fn sweep_expected(r: &ClosedChannelRecord, table: &AddressTable) -> bool {
+    let own = r.holder_commitment_txid_hex.is_some() && r.holder_commitment_txid_hex.as_deref() == r.closing_txid_hex.as_deref();
+    if own { return true; }
+    match r.destination_address.as_deref() {
+        Some(d) => !table.is_onchain_address(d),
+        None => false,   // the close is not resolved yet; the poll comes first
+    }
+}
+
+/// v407: does the watcher look at this record this minute? A close by force with a closing transaction, and either
+/// no sweep recorded where one can come, or an id recorded before the rule (checked once).
+fn sweep_look_wanted(r: &ClosedChannelRecord, table: &AddressTable) -> bool {
+    if r.closing_txid_hex.is_none() || !matches!(r.kind, CloseKind::Force) { return false; }
+    let under_rule = r.sweep_rule_ver == Some(crate::closed_channel_log::SWEEP_RULE_VER);
+    match r.sweep_txid_hex {
+        Some(_) => !under_rule,
+        None => sweep_expected(r, table),
+    }
+}
+
+/// v407: what a look changes on the record.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SweepChange { Record(String), TakeAway, Nothing }
+
+pub(crate) fn sweep_change(r: &ClosedChannelRecord, look: &SweepLook) -> SweepChange {
+    let under_rule = r.sweep_rule_ver == Some(crate::closed_channel_log::SWEEP_RULE_VER);
+    match look {
+        SweepLook::Found(txid) => {
+            if under_rule && r.sweep_txid_hex.as_deref() == Some(txid.as_str()) { SweepChange::Nothing } else { SweepChange::Record(txid.clone()) }
+        }
+        // an id from before the rule that the rule does not bear out is taken away; the look goes on each minute
+        SweepLook::NotYet => if r.sweep_txid_hex.is_some() && !under_rule { SweepChange::TakeAway } else { SweepChange::Nothing },
+        SweepLook::Read(_) => SweepChange::Nothing,
     }
 }
 
@@ -393,6 +558,8 @@ fn build_address_table(
 ) -> LijResult<AddressTable> {
     let secp = Secp256k1::new();
     let mut by_script_hex = HashMap::new();
+    let mut onchain_script_hex = std::collections::HashSet::new();
+    let mut onchain_address = std::collections::HashSet::new();
 
     for n in 0..=max_index {
         // BIP84 cooperative path
@@ -406,6 +573,8 @@ fn build_address_table(
         let coop_pubkey = bitcoin::PublicKey::new(coop_child.private_key.public_key(&secp));
         let coop_address = Address::p2wpkh(&bitcoin::CompressedPublicKey(coop_pubkey.inner), network);
         let coop_script_hex = hex::encode(coop_address.script_pubkey().as_bytes());
+        onchain_script_hex.insert(coop_script_hex.clone());   // v407
+        onchain_address.insert(coop_address.to_string());
         by_script_hex.insert(coop_script_hex, coop_address.to_string());
 
         // m/525h force-close path — P2WPKH variant (STATIC_REMOTE_KEY channels, e.g. LSPS1)
@@ -444,7 +613,13 @@ fn build_address_table(
         by_script_hex.insert(fc_anchor_script_hex, fc_anchor_address.to_string());
     }
 
-    Ok(AddressTable { by_script_hex })
+    Ok(AddressTable { by_script_hex, onchain_script_hex, onchain_address })
+}
+
+/// v407, for node.rs's test: is this script one of the on-chain balance's, with the table built to this index?
+#[cfg(test)]
+pub(crate) fn is_onchain_script_for(root: &RootKey, network: Network, max_index: u32, script_hex: &str) -> bool {
+    build_address_table(&root.shutdown_xpriv().unwrap(), &root.static_remotekey_xpriv().unwrap(), max_index, network).unwrap().is_onchain_script(script_hex)
 }
 
 // ── Outpoint parsing ────────────────────────────────────────────────────────
@@ -588,6 +763,176 @@ mod tests {
         watcher.clear_failures("abc");
         // Should be back to normal POLL_INTERVAL_SECS
         assert!(watcher.should_poll("abc", 1000 + POLL_INTERVAL_SECS + 1));
+    }
+
+    // ── v407: the sweep of a close, by one rule ─────────────────────────────────────────────────────────────────
+    // The field case of 2026-12-07, with made-up ids, scripts and amounts: the wallet's own transaction closed a
+    // channel with two outputs — one on the wallet's timelocked script (unspent for a week) and one to the
+    // provider, which the provider moved three blocks on with a transaction of its own to an address of its own.
+    // The record carried that transaction of the provider as "sweep_txid".
+    use crate::independent::{EsploraOutspend, EsploraTxStatus, EsploraTxVout};
+    use std::collections::HashSet;
+
+    const CLOSE: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+    const PROVIDERS_MOVE: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    const REAL_SWEEP: &str = "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
+    // scripts that are nobody's in the table: the wallet's timelocked script, the provider's two addresses
+    const TIMELOCKED: &str = "0020d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
+    const PROVIDER_P2WPKH: &str = "0014e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
+    const PROVIDER_P2TR: &str = "5120f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6";
+
+    fn table() -> AddressTable {
+        let root = test_root();
+        build_address_table(&root.shutdown_xpriv().unwrap(), &root.static_remotekey_xpriv().unwrap(), 5, Network::Bitcoin).unwrap()
+    }
+    /// the script of the wallet's on-chain address m/84'/0'/0'/0/n, and of the m/525 P2WPKH form at n
+    fn onchain_script(n: u32) -> String {
+        let secp = Secp256k1::new();
+        let k = test_root().shutdown_xpriv().unwrap().derive_priv(&secp, &DerivationPath::from(vec![ChildNumber::from_normal_idx(n).unwrap()])).unwrap();
+        let pk = bitcoin::PublicKey::new(k.private_key.public_key(&secp));
+        hex::encode(Address::p2wpkh(&bitcoin::CompressedPublicKey(pk.inner), Network::Bitcoin).script_pubkey().as_bytes())
+    }
+    fn m525_script(n: u32) -> String {
+        let secp = Secp256k1::new();
+        let k = test_root().static_remotekey_xpriv().unwrap().derive_priv(&secp, &DerivationPath::from(vec![ChildNumber::from_normal_idx(n).unwrap()])).unwrap();
+        let pk = bitcoin::PublicKey::new(k.private_key.public_key(&secp));
+        hex::encode(Address::p2wpkh(&bitcoin::CompressedPublicKey(pk.inner), Network::Bitcoin).script_pubkey().as_bytes())
+    }
+    fn tx(txid: &str, outs: &[(&str, u64)]) -> EsploraTx {
+        EsploraTx { txid: txid.into(), vouts: outs.iter().map(|(s, v)| EsploraTxVout { scriptpubkey: s.to_string(), value: *v, script_type: String::new(), address: None }).collect(),
+            vins: vec![], fee: 0, weight: 0, confirmed: true, block_height: Some(900_121), block_time: None }
+    }
+    fn unspent() -> EsploraOutspend { EsploraOutspend { spent: false, txid: None, vin: None, status: None } }
+    fn spent_by(txid: &str, confirmed: bool) -> EsploraOutspend {
+        EsploraOutspend { spent: true, txid: Some(txid.into()), vin: Some(0), status: Some(EsploraTxStatus { confirmed, block_height: if confirmed { Some(900_124) } else { None }, block_hash: None }) }
+    }
+    fn none() -> HashSet<String> { HashSet::new() }
+    fn field_close() -> EsploraTx { tx(CLOSE, &[(TIMELOCKED, 40_000), (PROVIDER_P2WPKH, 55_000)]) }
+    fn read(txs: &[EsploraTx]) -> HashMap<String, EsploraTx> { txs.iter().map(|t| (t.txid.clone(), t.clone())).collect() }
+
+    #[test]
+    fn v407_the_field_case_the_providers_move_is_not_this_wallets_sweep() {
+        let t = table();
+        let outspends = vec![unspent(), spent_by(PROVIDERS_MOVE, true)];
+        // first look: the spender has to be read
+        assert_eq!(look_for_sweep(&field_close(), &outspends, &HashMap::new(), &none(), &t), SweepLook::Read(vec![PROVIDERS_MOVE.to_string()]));
+        // read: it pays the provider's own address — not the sweep (until v406 it was recorded as one)
+        let providers = tx(PROVIDERS_MOVE, &[(PROVIDER_P2TR, 54_800)]);
+        assert!(!pays_onchain_address(&providers, &t));
+        assert_eq!(look_for_sweep(&field_close(), &outspends, &read(&[providers]), &none(), &t), SweepLook::NotYet);
+        // remembered as not ours: the next minute it is not read again
+        let remembered: HashSet<String> = [PROVIDERS_MOVE.to_string()].into_iter().collect();
+        assert_eq!(look_for_sweep(&field_close(), &outspends, &HashMap::new(), &remembered, &t), SweepLook::NotYet);
+    }
+
+    #[test]
+    fn v407_the_real_sweep_is_found_once_it_is_in_a_block() {
+        let t = table();
+        let sweep = tx(REAL_SWEEP, &[(&onchain_script(3), 39_600)]);
+        let remembered: HashSet<String> = [PROVIDERS_MOVE.to_string()].into_iter().collect();
+        // sent, not in a block yet: nothing is read, nothing recorded (a transaction that waits can still be replaced)
+        let waiting = vec![spent_by(REAL_SWEEP, false), spent_by(PROVIDERS_MOVE, true)];
+        assert_eq!(look_for_sweep(&field_close(), &waiting, &HashMap::new(), &remembered, &t), SweepLook::NotYet);
+        // in a block: read, then found
+        let landed = vec![spent_by(REAL_SWEEP, true), spent_by(PROVIDERS_MOVE, true)];
+        assert_eq!(look_for_sweep(&field_close(), &landed, &HashMap::new(), &remembered, &t), SweepLook::Read(vec![REAL_SWEEP.to_string()]));
+        assert_eq!(look_for_sweep(&field_close(), &landed, &read(&[sweep.clone()]), &remembered, &t), SweepLook::Found(REAL_SWEEP.to_string()));
+        // and with nothing remembered, both spenders read in one go, whatever their order among the outputs
+        let providers = tx(PROVIDERS_MOVE, &[(PROVIDER_P2TR, 54_800)]);
+        assert_eq!(look_for_sweep(&field_close(), &landed, &HashMap::new(), &none(), &t), SweepLook::Read(vec![REAL_SWEEP.to_string(), PROVIDERS_MOVE.to_string()]));
+        assert_eq!(look_for_sweep(&field_close(), &landed, &read(&[sweep.clone(), providers.clone()]), &none(), &t), SweepLook::Found(REAL_SWEEP.to_string()));
+        let swapped = tx(CLOSE, &[(PROVIDER_P2WPKH, 55_000), (TIMELOCKED, 40_000)]);
+        let landed_swapped = vec![spent_by(PROVIDERS_MOVE, true), spent_by(REAL_SWEEP, true)];
+        assert_eq!(look_for_sweep(&swapped, &landed_swapped, &read(&[sweep, providers]), &none(), &t), SweepLook::Found(REAL_SWEEP.to_string()));
+    }
+
+    #[test]
+    fn v407_a_coin_that_arrived_with_the_close_has_no_sweep_whatever_spends_it_later() {
+        // the provider's transaction on a pinned channel: the wallet's money sits on its on-chain address at once.
+        // Weeks on the wallet user spends that coin, with change back to another on-chain address of the wallet —
+        // a transaction that "spends an output of the close and pays an address of ours", and is no sweep.
+        let t = table();
+        let close = tx(CLOSE, &[(&onchain_script(2), 80_000), (PROVIDER_P2WPKH, 14_000)]);
+        let users_spend = tx(REAL_SWEEP, &[(PROVIDER_P2TR, 50_000), (&onchain_script(4), 29_500)]);
+        let outspends = vec![spent_by(REAL_SWEEP, true), unspent()];
+        assert_eq!(look_for_sweep(&close, &outspends, &HashMap::new(), &none(), &t), SweepLook::NotYet, "not even read");
+        assert_eq!(look_for_sweep(&close, &outspends, &read(&[users_spend]), &none(), &t), SweepLook::NotYet);
+    }
+
+    #[test]
+    fn v407_an_m525_output_is_swept_like_the_timelocked_one() {
+        // the provider's transaction on a channel that is not pinned: the wallet's money sits on an m/525 form and
+        // the wallet's sweeper moves it to the on-chain balance
+        let t = table();
+        let close = tx(CLOSE, &[(&m525_script(1), 70_000), (PROVIDER_P2WPKH, 24_000)]);
+        let sweep = tx(REAL_SWEEP, &[(&onchain_script(0), 69_700)]);
+        let outspends = vec![spent_by(REAL_SWEEP, true), unspent()];
+        assert_eq!(look_for_sweep(&close, &outspends, &read(&[sweep]), &none(), &t), SweepLook::Found(REAL_SWEEP.to_string()));
+    }
+
+    fn force_record(holder_is_close: bool, dest: Option<&str>, sweep: Option<&str>, ver: Option<u8>) -> ClosedChannelRecord {
+        let mut r = crate::closed_channel_log::record_for_tests();
+        r.kind = CloseKind::Force;
+        r.closing_txid_hex = Some(CLOSE.into());
+        r.closing_confirmed = true;
+        r.holder_commitment_txid_hex = Some(if holder_is_close { CLOSE.to_string() } else { "ab".repeat(32) });
+        r.destination_address = dest.map(|d| d.to_string());
+        r.sweep_txid_hex = sweep.map(|s| s.to_string());
+        r.sweep_rule_ver = ver;
+        r
+    }
+
+    #[test]
+    fn v407_which_records_are_looked_at() {
+        let t = table();
+        let onchain_addr = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";   // m/84'/0'/0'/0/0 of the test words
+        let m525_addr = "bc1qrffjk8zt6uqsv376pfeqkz524llh425m96neru";      // m/525'/0/0/0/0
+        assert!(t.is_onchain_address(onchain_addr) && !t.is_onchain_address(m525_addr) && t.is_onchain_script(&onchain_script(0)) && !t.is_onchain_script(&m525_script(0)));
+        // the wallet's own transaction closed it: looked at every minute until the sweep is recorded under the rule
+        let own = force_record(true, Some("unmatched - check on-chain"), None, None);
+        assert!(sweep_expected(&own, &t) && sweep_look_wanted(&own, &t));
+        assert!(sweep_look_wanted(&force_record(true, Some("unmatched - check on-chain"), None, Some(1)), &t), "still none after a look: looked at again");
+        assert!(!sweep_look_wanted(&force_record(true, Some("unmatched - check on-chain"), Some(REAL_SWEEP), Some(1)), &t), "recorded under the rule: done");
+        // THE FIELD RECORD: an id from before the rule — looked at
+        assert!(sweep_look_wanted(&force_record(true, Some("unmatched - check on-chain"), Some(PROVIDERS_MOVE), None), &t));
+        // a record from before the holder's id was kept, destination unmatched: the wallet's own transaction
+        let mut old = force_record(false, Some("unmatched - check on-chain"), None, None); old.holder_commitment_txid_hex = None;
+        assert!(sweep_expected(&old, &t) && sweep_look_wanted(&old, &t));
+        // the provider's transaction, pinned channel — paid the on-chain address directly: NEVER asked about …
+        let delivered = force_record(false, Some(onchain_addr), None, None);
+        assert!(!sweep_expected(&delivered, &t) && !sweep_look_wanted(&delivered, &t));
+        // … unless it carries an id from before the rule: looked at once (and the id taken away without a read)
+        let delivered_old_id = force_record(false, Some(onchain_addr), Some(REAL_SWEEP), None);
+        assert!(!sweep_expected(&delivered_old_id, &t) && sweep_look_wanted(&delivered_old_id, &t));
+        // the provider's transaction, channel not pinned — an m/525 form: a sweep comes
+        assert!(sweep_look_wanted(&force_record(false, Some(m525_addr), None, None), &t));
+        // never: a cooperative close; a close with no closing transaction yet; a close not resolved
+        let mut coop = force_record(true, Some(onchain_addr), None, None); coop.kind = CloseKind::Cooperative;
+        assert!(!sweep_look_wanted(&coop, &t));
+        let mut no_tx = force_record(true, None, None, None); no_tx.closing_txid_hex = None;
+        assert!(!sweep_look_wanted(&no_tx, &t));
+        assert!(!sweep_look_wanted(&force_record(false, None, None, None), &t));
+    }
+
+    #[test]
+    fn v407_what_a_look_changes_on_the_record() {
+        let field = force_record(true, Some("unmatched - check on-chain"), Some(PROVIDERS_MOVE), None);
+        // the field record before the real sweep lands: the wrong id is taken away
+        assert_eq!(sweep_change(&field, &SweepLook::NotYet), SweepChange::TakeAway);
+        // … and if the real sweep has landed by the first look: replaced in one step
+        assert_eq!(sweep_change(&field, &SweepLook::Found(REAL_SWEEP.into())), SweepChange::Record(REAL_SWEEP.into()));
+        // a reading still owed changes nothing
+        assert_eq!(sweep_change(&field, &SweepLook::Read(vec![REAL_SWEEP.into()])), SweepChange::Nothing);
+        // no id, nothing found: nothing written (no write every minute)
+        assert_eq!(sweep_change(&force_record(true, None, None, None), &SweepLook::NotYet), SweepChange::Nothing);
+        assert_eq!(sweep_change(&force_record(true, None, None, Some(1)), &SweepLook::NotYet), SweepChange::Nothing);
+        // found: recorded
+        assert_eq!(sweep_change(&force_record(true, None, None, Some(1)), &SweepLook::Found(REAL_SWEEP.into())), SweepChange::Record(REAL_SWEEP.into()));
+        // an id from before the rule that the rule bears out: kept, and marked as under the rule
+        assert_eq!(sweep_change(&force_record(false, None, Some(REAL_SWEEP), None), &SweepLook::Found(REAL_SWEEP.into())), SweepChange::Record(REAL_SWEEP.into()));
+        // an id under the rule is never taken away by a later look
+        assert_eq!(sweep_change(&force_record(true, None, Some(REAL_SWEEP), Some(1)), &SweepLook::NotYet), SweepChange::Nothing);
+        assert_eq!(sweep_change(&force_record(true, None, Some(REAL_SWEEP), Some(1)), &SweepLook::Found(REAL_SWEEP.into())), SweepChange::Nothing);
     }
 
     use std::str::FromStr;

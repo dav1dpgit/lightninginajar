@@ -268,6 +268,53 @@ pub type LijOutputSweeper = lightning::util::sweep::OutputSweeperSync<
     Arc<KeysManager>,
 >;
 
+// ─── v406: the sweep is asked for ────────────────────────────────────
+
+/// v406 (S76 Mon 2026-12-07 — DP 21:31: an alert "60,382 sats returning from Lightning · soon" on a wallet whose two
+/// closes by force were 6 and 7 days old; 22:36 "Go on the fixes. Make sure you don't break anything."). THE FAULT:
+/// since the engine moved to library 0.2 (S45/S46, 2026-09) the sweeper builds and sends its spend ONLY inside
+/// `regenerate_and_broadcast_spend_if_necessary`. A new block (`best_block_updated`) only records the block and puts
+/// away confirmed outputs; `track_spendable_outputs` only keeps the output. The library's own background program
+/// calls that function on a timer; this engine has its own loop (`LijNode::background_tick`) and never called it —
+/// the name stood nowhere in lij-core or lij-wasm. So an output that needs a sweep (this wallet's own output after
+/// ITS close transaction closed a channel — a `DelayedPaymentOutput`) stayed "pending_broadcast" for good: the field
+/// wallet's report had two such outputs, the sweeper at the newest block, the broadcaster's queue empty, no failure,
+/// and the wallet's own trial of the spend "OK". A cooperative close and a close by the provider's transaction pay
+/// the wallet's on-chain address directly and were never touched by this.
+///
+/// How often the engine asks (in ticks of `background_tick`, one a second): every 30, as the library's own program
+/// does (its SWEEPER_TIMER is 30 s). Not at the first tick: the sweeper's newest block is then the one it had when
+/// the wallet was closed, and a spend built at that block would be built again one block later.
+pub const SWEEP_ASK_EVERY_TICKS: u64 = 30;
+
+/// v406: is this tick one at which the sweeper is asked?
+pub fn sweep_ask_due(tick_count: u64) -> bool {
+    tick_count > 0 && tick_count % SWEEP_ASK_EVERY_TICKS == 0
+}
+
+/// v406: ask the sweeper to build and send the spend of every output that is due — the library's
+/// `regenerate_and_broadcast_spend_if_necessary`. The library sends at most once per output per block, sends nothing
+/// for an output whose sweep has confirmed or that is still held back, and does nothing when no output is due; the
+/// transaction goes to the engine's broadcaster like every other. Returns what happened, for the log and the tests:
+/// `Ok(())` — the library ran to its end (with or without anything to send); `Err(why)` — it could not build the
+/// spend or keep its state, or did not finish in one step.
+///
+/// The library's own sync call (`OutputSweeperSync::regenerate_and_broadcast_spend_if_necessary`) stops the program
+/// (`unreachable!`) if its inner step does not finish at once. With this engine's storage and address source, which
+/// answer at once, it always does — `track_spendable_outputs` has relied on the same since v0.2.0 — but a stop inside
+/// the background loop would end the wallet, so the inner step is run here and "not finished" is an answer, not a stop.
+pub fn ask_sweep(sweeper: &LijOutputSweeper) -> Result<(), &'static str> {
+    use std::future::Future;
+    let mut fut = Box::pin(sweeper.sweeper_async().regenerate_and_broadcast_spend_if_necessary());
+    let waker = futures::task::noop_waker();
+    let mut ctx = std::task::Context::from_waker(&waker);
+    match fut.as_mut().poll(&mut ctx) {
+        std::task::Poll::Ready(Ok(())) => Ok(()),
+        std::task::Poll::Ready(Err(())) => Err("the sweeper could not build the spend or keep its state"),
+        std::task::Poll::Pending => Err("the sweeper's step did not finish at once"),
+    }
+}
+
 // ─── build_output_sweeper ───────────────────────────────────────────────────
 
 /// Construct a [`LijOutputSweeper`], restoring from persisted [`LijKVStore`]

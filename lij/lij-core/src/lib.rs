@@ -21,6 +21,9 @@ pub mod lsp;
 pub mod lsps2;
 pub mod node;
 pub mod push;   // v280 (S49): Push Key — the pure half (link, pair, records)
+pub mod offers;          // BOLT 12 STEP 1 — the wallet pays an offer (docs/design/bolt12/step1-r1.md); prepared, not released
+pub mod offers_recv;     // v409, BOLT 12 STEP 2a — this wallet's own offer, paid while the wallet is closed (docs/design/bolt12/step2a-r3.md)
+pub mod offers_stage0;   // BOLT 12 STAGE 0 — TEST BRANCH ONLY (docs/design/bolt12/stage0-r1.md)
 pub mod parts_wait;   // v403 (S74): the parts of a payment that wait for the rest, and when they go back — by the clock
 pub mod peer;
 pub mod persist;

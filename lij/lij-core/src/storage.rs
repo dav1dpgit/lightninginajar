@@ -248,7 +248,7 @@ impl CopyCloud for WalletCloud<'_> {
         out
     }
     async fn meta(&self) -> LijResult<Option<BackupMeta>> {
-        let pubkey = self.signer.portable_pubkey_hex()?;
+        let pubkey = self.signer.backup_pubkey_hex_in_use()?;   // v404: the key in use — the backup key once moved
         self.client.meta(&pubkey, self.signer).await
     }
 }
@@ -499,6 +499,9 @@ pub trait BackupSigner {
     /// 128-hex compact secp256k1 ECDSA signature over a 32-byte digest,
     /// produced with the portable private key.
     fn sign_backup(&self, digest: &[u8; 32]) -> LijResult<String>;
+    /// v404: ask for the challenge by the copy's NAME in a body (the backup key) — false: by the key in the address,
+    /// as every engine to v403 asked (the m/525h key, until this wallet has moved).
+    fn by_name(&self) -> bool { false }
 }
 
 /// Trait that abstracts storage operations.
@@ -726,7 +729,19 @@ impl KvBackupClient {
     }
 
     /// Fetch a single-use challenge nonce bound to `pubkey` from the Worker.
-    async fn get_challenge(&self, pubkey: &str) -> LijResult<String> {
+    /// v404: `by_name` — asked for by the copy's name in a body (worker 0.26.0), so nothing of a key is in an address.
+    /// A door that does not know that form (its 404) is asked the old way, with this same key.
+    async fn get_challenge(&self, pubkey: &str, by_name: bool) -> LijResult<String> {
+        if by_name {
+            let url = format!("{}/backup/challenge", self.config.worker_url);
+            let body = serde_json::json!({ "id": backup_name_of(pubkey)? }).to_string();
+            if let Some(text) = http_post_json_opt(&url, &body).await? {
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| LijError::Backup(format!("challenge parse: {e}")))?;
+                return v.get("nonce").and_then(|n| n.as_str()).map(|s| s.to_string())
+                    .ok_or_else(|| LijError::Backup("challenge: no nonce field".into()));
+            }
+        }
         let url = format!("{}/backup/challenge?pubkey={pubkey}", self.config.worker_url);
         let text = http_get_auth(&url, "")
             .await?
@@ -747,7 +762,7 @@ impl KvBackupClient {
         // left the phone; it is marked so (BACKUP_NOT_SENT) and upload_copy keeps no note of a copy that was never sent.
         let not_sent = |e: LijError| LijError::Backup(format!("{BACKUP_NOT_SENT}{e}"));
         let pubkey = signer.portable_pubkey_hex().map_err(not_sent)?;
-        let nonce = self.get_challenge(&pubkey).await.map_err(not_sent)?;
+        let nonce = self.get_challenge(&pubkey, signer.by_name()).await.map_err(not_sent)?;
         // v358 (S64, Kimi round 2 K6a): the push's proof binds the copy it authorises — its fingerprint and its number —
         // under the lij-backup-v2 digest; the body says so (auth_v 2). Worker 0.18.0 verifies v2 and still takes v1
         // from older engines for one release; a v1 proof never authorised a particular copy.
@@ -773,7 +788,7 @@ impl KvBackupClient {
     /// forget it. Returns whether a blob existed. Local state is untouched.
     pub async fn forget(&self, signer: &dyn BackupSigner) -> LijResult<bool> {
         let pubkey = signer.portable_pubkey_hex()?;
-        let nonce = self.get_challenge(&pubkey).await?;
+        let nonce = self.get_challenge(&pubkey, signer.by_name()).await?;
         let digest = backup_digest(BACKUP_ACTION_FORGET, &nonce, &pubkey)?;
         let signature = signer.sign_backup(&digest)?;
         let envelope = serde_json::json!({
@@ -791,6 +806,39 @@ impl KvBackupClient {
         Ok(v.get("existed").and_then(|e| e.as_bool()).unwrap_or(false))
     }
 
+    /// v404: is a copy held under this NAME (worker 0.26.0 /backup/exists) — asked with a hash, no signature.
+    /// Ok(None) = the door has no such question (a door before 0.26.0).
+    pub async fn exists(&self, name: &str) -> LijResult<Option<BackupExists>> {
+        let url = format!("{}/backup/exists", self.config.worker_url);
+        match http_post_json_opt(&url, &serde_json::json!({ "id": name }).to_string()).await? {
+            None => Ok(None),
+            Some(text) => parse_backup_exists(&text).map(Some),
+        }
+    }
+
+    /// v404: THE MOVE (worker 0.27.0 /backup/moved): both keys sign, each over the other's name; the store then keeps
+    /// one copy under the new name and a pointer under the old. Nothing is uploaded.
+    pub async fn moved(&self, old: &dyn BackupSigner, new: &dyn BackupSigner) -> LijResult<MoveAnswer> {
+        let (op, np) = (old.portable_pubkey_hex()?, new.portable_pubkey_hex()?);
+        let on = self.get_challenge(&op, false).await?;
+        let nn = self.get_challenge(&np, true).await?;
+        let od = backup_digest_move(&on, &op, &backup_name_of(&np)?)?;
+        let nd = backup_digest_move(&nn, &np, &backup_name_of(&op)?)?;
+        let body = serde_json::json!({
+            "old": { "pubkey_hex": op, "nonce": on, "signature": old.sign_backup(&od)? },
+            "new": { "pubkey_hex": np, "nonce": nn, "signature": new.sign_backup(&nd)? },
+        });
+        let url = format!("{}/backup/moved", self.config.worker_url);
+        match http_post_json_opt(&url, &body.to_string()).await {
+            Ok(Some(text)) => Ok(parse_move_answer(&text)),
+            Ok(None) => Ok(MoveAnswer::NotYet("the door has no /backup/moved".into())),
+            Err(e) => {
+                let s = e.to_string();
+                if s.contains("HTTP 409") { Ok(MoveAnswer::NotYet(s)) } else { Err(e) }
+            }
+        }
+    }
+
     /// v310 (S57, DP 2026-10-07 "Go with … 1"): the cloud copy's NUMBER AND DATE only (worker 0.9.0 /backup/meta) —
     /// the wallet compares them with its own before it connects to its provider, without pulling the whole sealed
     /// copy (~1.4 MB) at every unlock. Same signed challenge as pull ("backup-read"). Ok(Some(BackupMeta)) (v319: with
@@ -801,7 +849,7 @@ impl KvBackupClient {
         pubkey_hex: &str,
         signer: &dyn BackupSigner,
     ) -> LijResult<Option<BackupMeta>> {
-        let nonce = self.get_challenge(pubkey_hex).await?;
+        let nonce = self.get_challenge(pubkey_hex, signer.by_name()).await?;
         let digest = backup_digest(BACKUP_ACTION_READ, &nonce, pubkey_hex)?;
         let signature = signer.sign_backup(&digest)?;
         let envelope = serde_json::json!({
@@ -821,7 +869,7 @@ impl KvBackupClient {
         pubkey_hex: &str,
         signer: &dyn BackupSigner,
     ) -> LijResult<Option<StateBlob>> {
-        let nonce = self.get_challenge(pubkey_hex).await?;
+        let nonce = self.get_challenge(pubkey_hex, signer.by_name()).await?;
         let digest = backup_digest(BACKUP_ACTION_READ, &nonce, pubkey_hex)?;
         let signature = signer.sign_backup(&digest)?;
         let envelope = serde_json::json!({
@@ -1003,6 +1051,117 @@ pub(crate) fn backup_digest_v2(action: &str, nonce_hex: &str, pubkey_hex: &str, 
     h.update(&fp);
     h.update(version.to_be_bytes());
     Ok(h.finalize().into())
+}
+
+/// v404: the name of the copy a public key signs for: sha256 of its 33 bytes, hex (the worker's backupName).
+pub fn backup_name_of(pubkey_hex: &str) -> LijResult<String> {
+    use sha2::{Digest, Sha256};
+    let pk = hex::decode(pubkey_hex).map_err(|e| LijError::Backup(format!("pubkey hex decode: {e}")))?;
+    if pk.len() != 33 { return Err(LijError::Backup("pubkey: not 33 bytes".into())); }
+    Ok(hex::encode(Sha256::digest(&pk)))
+}
+
+/// v404: the move's signed text — sha256("lij-backup-v3" || "backup-move" || nonce || pubkey || the OTHER key's name
+/// (32 bytes)), the worker's backupDigestMove.
+const BACKUP_DOMAIN_V3: &[u8] = b"lij-backup-v3";
+const BACKUP_ACTION_MOVE: &str = "backup-move";
+pub(crate) fn backup_digest_move(nonce_hex: &str, pubkey_hex: &str, other_name_hex: &str) -> LijResult<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let nonce = hex::decode(nonce_hex).map_err(|e| LijError::Backup(format!("nonce hex decode: {e}")))?;
+    let pubkey = hex::decode(pubkey_hex).map_err(|e| LijError::Backup(format!("pubkey hex decode: {e}")))?;
+    let other = hex::decode(other_name_hex).map_err(|e| LijError::Backup(format!("name hex decode: {e}")))?;
+    if other.len() != 32 { return Err(LijError::Backup("name: not 32 bytes".into())); }
+    let mut h = Sha256::new();
+    h.update(BACKUP_DOMAIN_V3);
+    h.update(BACKUP_ACTION_MOVE.as_bytes());
+    h.update(&nonce);
+    h.update(&pubkey);
+    h.update(&other);
+    Ok(h.finalize().into())
+}
+
+/// v404: what /backup/exists says of a name. `found`: a copy is held under it. `moved`: the name points to another
+/// (this wallet has moved). `ready`: the door takes a move — a "no copy" from a door that is not ready is not final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupExists { pub found: bool, pub moved: bool, pub ready: bool }
+pub(crate) fn parse_backup_exists(text: &str) -> LijResult<BackupExists> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| LijError::Backup(format!("exists parse: {e}")))?;
+    let found = v.get("found").and_then(|b| b.as_bool()).ok_or_else(|| LijError::Backup("exists: no found field".into()))?;
+    let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);   // a 0.26.0 door: neither moved nor ready
+    Ok(BackupExists { found, moved: b("moved"), ready: b("ready") })
+}
+
+/// v404: the store's answer to a move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveAnswer { Taken, NotYet(String) }
+pub(crate) fn parse_move_answer(text: &str) -> MoveAnswer {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) if v.get("moved").and_then(|b| b.as_bool()) == Some(true) => MoveAnswer::Taken,
+        _ => MoveAnswer::NotYet(text.chars().take(200).collect()),
+    }
+}
+
+/// v404: the mark "this wallet has moved to its backup key" — in the wallet's own storage. Set once, never cleared.
+pub const KEY_BACKUP_MOVED: &str = "lij_backup_moved";
+pub fn backup_moved_mark(storage: &dyn LijStorage) -> bool {
+    matches!(storage.get(KEY_BACKUP_MOVED), Ok(Some(_)))
+}
+pub fn backup_moved_set(storage: &dyn LijStorage) -> LijResult<()> {
+    storage.set(KEY_BACKUP_MOVED, b"1")
+}
+
+/// v404: the two questions the settling asks of the store. The wallet's own: WalletIdentityCloud. In the tests: a stand-in.
+#[allow(async_fn_in_trait)]
+pub trait IdentityCloud {
+    /// What the store says of the OLD name. Ok(None) = a door that does not know the question.
+    async fn exists_old(&self) -> LijResult<Option<BackupExists>>;
+    /// The move, signed by both keys.
+    async fn move_now(&self) -> LijResult<MoveAnswer>;
+}
+pub struct WalletIdentityCloud<'a> {
+    pub client: &'a KvBackupClient,
+    pub root: &'a crate::key::RootKey,
+}
+impl IdentityCloud for WalletIdentityCloud<'_> {
+    async fn exists_old(&self) -> LijResult<Option<BackupExists>> {
+        self.client.exists(&self.root.backup_name_old()?).await
+    }
+    async fn move_now(&self) -> LijResult<MoveAnswer> {
+        self.client.moved(&crate::key::OldBackupKey(self.root), &crate::key::NewBackupKey(self.root)).await
+    }
+}
+
+/// v404 (docs/design/public-keys/public-keys-repair-r3.md §3): WHICH BACKUP KEY THIS WALLET USES, settled before a
+/// cloud request. A wallet that carries the mark uses the backup key. One that does not asks the store, BY A HASH,
+/// what it holds under the old name:
+///   · the old name points to another (a second phone of this wallet moved it) → marked;
+///   · nothing there, said by a door that takes moves → nothing to move → marked, and the m/525h key is never sent;
+///   · a copy there → the move (both keys sign; the store renames what it holds — nothing is uploaded, the copy's
+///     number goes on unbroken) → marked when taken;
+///   · a door that is not ready, or does not know the question, or no answer → NOT marked: this start goes on under
+///     the old key exactly as engine v403 did, and the next start asks again.
+/// The word returned is for the log and the tests.
+pub async fn backup_settle_identity<C: IdentityCloud>(storage: &dyn LijStorage, cloud: &C, root: &crate::key::RootKey) -> &'static str {
+    if root.backup_is_moved() { return "moved"; }
+    if backup_moved_mark(storage) { root.set_backup_moved(); return "moved"; }
+    let mark = |why: &'static str| -> &'static str {
+        match backup_moved_set(storage) {
+            Ok(()) => { root.set_backup_moved(); log::info!("[v404] backup key: {why} — this wallet now signs for its cloud copy with its backup key"); why }
+            Err(e) => { log::warn!("[v404] backup key: the mark could not be written ({e}) — the old key for this start"); "mark-not-written" }
+        }
+    };
+    match cloud.exists_old().await {
+        Ok(Some(e)) if e.moved => mark("moved-elsewhere"),
+        Ok(Some(e)) if !e.ready => { log::info!("[v404] backup key: the store does not take a move yet — the old key for this start"); "door-not-ready" }
+        Ok(Some(e)) if !e.found => mark("nothing-to-move"),
+        Ok(Some(_)) => match cloud.move_now().await {
+            Ok(MoveAnswer::Taken) => mark("moved-now"),
+            Ok(MoveAnswer::NotYet(why)) => { log::info!("[v404] backup key: the move was not taken ({why}) — the old key for this start"); "not-yet" }
+            Err(e) => { log::warn!("[v404] backup key: the move got no answer ({e}) — the old key for this start"); "no-answer" }
+        },
+        Ok(None) => "old-door",
+        Err(e) => { log::warn!("[v404] backup key: the store gave no answer ({e}) — the old key for this start"); "no-answer" }
+    }
 }
 
 fn backup_digest(action: &str, nonce_hex: &str, pubkey_hex: &str) -> LijResult<[u8; 32]> {
@@ -1402,6 +1561,114 @@ mod v319_own_upload_tests {
     }
     /// The next copy as the engine takes it: new bytes every time, the number only peeked.
     fn next_copy(s: &MemoryStorage, seed: u8) -> StateBlob { blob(seed, backup_version_peek(s).unwrap()) }
+
+    // ── v404: which backup key a wallet uses (docs/design/public-keys/public-keys-repair-r3.md §3) ──
+    struct FakeIdentity {
+        exists: std::cell::RefCell<LijResult<Option<BackupExists>>>,
+        mv: std::cell::RefCell<LijResult<MoveAnswer>>,
+        asked: std::cell::Cell<u32>,
+        moves: std::cell::Cell<u32>,
+    }
+    impl FakeIdentity {
+        fn new(exists: LijResult<Option<BackupExists>>, mv: LijResult<MoveAnswer>) -> Self {
+            Self { exists: std::cell::RefCell::new(exists), mv: std::cell::RefCell::new(mv), asked: std::cell::Cell::new(0), moves: std::cell::Cell::new(0) }
+        }
+    }
+    fn dup<T: Clone>(r: &LijResult<T>) -> LijResult<T> {
+        match r { Ok(v) => Ok(v.clone()), Err(e) => Err(LijError::Backup(e.to_string())) }
+    }
+    impl IdentityCloud for FakeIdentity {
+        async fn exists_old(&self) -> LijResult<Option<BackupExists>> { self.asked.set(self.asked.get() + 1); dup(&self.exists.borrow()) }
+        async fn move_now(&self) -> LijResult<MoveAnswer> { self.moves.set(self.moves.get() + 1); dup(&self.mv.borrow()) }
+    }
+    fn test_root() -> crate::key::RootKey {
+        let m: bip39::Mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".parse().unwrap();
+        crate::key::RootKey::from_mnemonic(&m, bitcoin::Network::Bitcoin).unwrap()
+    }
+    const EX: fn(bool, bool, bool) -> LijResult<Option<BackupExists>> = |found, moved, ready| Ok(Some(BackupExists { found, moved, ready }));
+
+    #[tokio::test]
+    async fn v404_a_wallet_with_a_copy_under_the_old_name_moves_and_is_marked() {
+        let (s, root) = (MemoryStorage::new(), test_root());
+        let c = FakeIdentity::new(EX(true, false, true), Ok(MoveAnswer::Taken));
+        assert_eq!(backup_settle_identity(&s, &c, &root).await, "moved-now");
+        assert!(root.backup_is_moved() && backup_moved_mark(&s));
+        assert_eq!((c.asked.get(), c.moves.get()), (1, 1));
+        // from now on nothing is asked: the flag, and at the next start the mark
+        assert_eq!(backup_settle_identity(&s, &c, &root).await, "moved");
+        let fresh = test_root();
+        assert_eq!(backup_settle_identity(&s, &c, &fresh).await, "moved");
+        assert!(fresh.backup_is_moved());
+        assert_eq!((c.asked.get(), c.moves.get()), (1, 1), "a marked wallet asks the store nothing");
+    }
+
+    #[tokio::test]
+    async fn v404_nothing_under_the_old_name_is_marked_without_the_old_key_only_when_the_door_is_ready() {
+        let (s, root) = (MemoryStorage::new(), test_root());
+        let c = FakeIdentity::new(EX(false, false, true), Ok(MoveAnswer::Taken));
+        assert_eq!(backup_settle_identity(&s, &c, &root).await, "nothing-to-move");
+        assert!(root.backup_is_moved() && backup_moved_mark(&s));
+        assert_eq!(c.moves.get(), 0, "no move request: the old key is never sent");
+        // the same "no" from a door that does not take moves is not final
+        let (s2, root2) = (MemoryStorage::new(), test_root());
+        let c2 = FakeIdentity::new(EX(false, false, false), Ok(MoveAnswer::Taken));
+        assert_eq!(backup_settle_identity(&s2, &c2, &root2).await, "door-not-ready");
+        assert!(!root2.backup_is_moved() && !backup_moved_mark(&s2));
+        // and a copy at a door that is not ready is not moved either
+        let c3 = FakeIdentity::new(EX(true, false, false), Ok(MoveAnswer::Taken));
+        assert_eq!(backup_settle_identity(&s2, &c3, &root2).await, "door-not-ready");
+        assert_eq!(c3.moves.get(), 0);
+        assert!(!root2.backup_is_moved());
+    }
+
+    #[tokio::test]
+    async fn v404_a_name_that_points_to_another_marks_this_phone_too() {
+        let (s, root) = (MemoryStorage::new(), test_root());
+        let c = FakeIdentity::new(EX(false, true, false), Ok(MoveAnswer::Taken));
+        assert_eq!(backup_settle_identity(&s, &c, &root).await, "moved-elsewhere");
+        assert!(root.backup_is_moved() && backup_moved_mark(&s));
+        assert_eq!(c.moves.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn v404_a_move_that_is_not_taken_leaves_the_wallet_on_its_old_key_and_asks_again() {
+        for (ex, mv, word) in [
+            (EX(true, false, true), Ok(MoveAnswer::NotYet("409".into())), "not-yet"),
+            (EX(true, false, true), Err(LijError::Backup("no answer".into())), "no-answer"),
+            (Ok(None), Ok(MoveAnswer::Taken), "old-door"),
+            (Err(LijError::Backup("no answer".into())), Ok(MoveAnswer::Taken), "no-answer"),
+        ] {
+            let (s, root) = (MemoryStorage::new(), test_root());
+            let c = FakeIdentity::new(ex, mv);
+            assert_eq!(backup_settle_identity(&s, &c, &root).await, word);
+            assert!(!root.backup_is_moved() && !backup_moved_mark(&s), "{word}: not marked");
+            use crate::storage::BackupSigner;
+            assert_eq!(BackupSigner::portable_pubkey_hex(&root).unwrap(), root.portable_pubkey_hex().unwrap(), "{word}: the old key signs, as engine v403");
+            assert!(!BackupSigner::by_name(&root));
+            // the next start asks again, and moves when the door takes it
+            *c.exists.borrow_mut() = EX(true, false, true);
+            *c.mv.borrow_mut() = Ok(MoveAnswer::Taken);
+            assert_eq!(backup_settle_identity(&s, &c, &root).await, "moved-now");
+        }
+    }
+
+    #[test]
+    fn v404_the_name_the_moves_signed_text_and_the_stores_answers() {
+        // the worker's backupName and backupDigestMove, pinned to values worked out outside the engine (Python hashlib)
+        assert_eq!(backup_name_of("02402e513bb98f1d44fbf7cb4400732e63c2fc8b15f04d2bec2996a572d716126c").unwrap(), "54e8255fbd18e88e995c158c118e449e2eeb33170c181a88cb7af45503eabcd9");
+        assert!(backup_name_of("02ab").is_err());
+        let d = backup_digest_move(&"11".repeat(32), "02402e513bb98f1d44fbf7cb4400732e63c2fc8b15f04d2bec2996a572d716126c", &"22".repeat(32)).unwrap();
+        assert_eq!(hex::encode(d), "fac218715677130ce05f5fd48e2b01619b0067d223771045215fc2b3e613ee10");
+        assert!(backup_digest_move(&"11".repeat(32), "02402e513bb98f1d44fbf7cb4400732e63c2fc8b15f04d2bec2996a572d716126c", "22").is_err());
+        assert_ne!(d, backup_digest_move(&"11".repeat(32), "02402e513bb98f1d44fbf7cb4400732e63c2fc8b15f04d2bec2996a572d716126c", &"23".repeat(32)).unwrap(), "another partner, another text");
+        // the store's answers
+        assert_eq!(parse_backup_exists(r#"{"found":true,"moved":false,"ready":true}"#).unwrap(), BackupExists { found: true, moved: false, ready: true });
+        assert_eq!(parse_backup_exists(r#"{"found":false}"#).unwrap(), BackupExists { found: false, moved: false, ready: false }, "a 0.26.0 door: never ready");
+        assert!(parse_backup_exists(r#"{"error":"x"}"#).is_err());
+        assert_eq!(parse_move_answer(r#"{"ok":true,"moved":true,"version":7314}"#), MoveAnswer::Taken);
+        assert_eq!(parse_move_answer(r#"{"ok":true,"moved":true,"already":true}"#), MoveAnswer::Taken);
+        assert!(matches!(parse_move_answer(r#"{"error":"this door does not take a move yet","mode":"both"}"#), MoveAnswer::NotYet(_)));
+    }
 
     #[tokio::test]
     async fn v380_the_incident_replayed_the_second_upload_goes_through_with_no_warning() {

@@ -116,6 +116,20 @@ mod lij_fixed_close_fee_tests;
 #[cfg(test)]
 #[allow(unused_mut)]
 mod lij_claim_same_pass_tests;
+#[cfg(test)]
+#[allow(unused_mut)]
+mod lij_offer_pay_tests;
+#[cfg(test)]
+#[allow(unused_mut)]
+mod lij_offer_stock_tests;
+// LiJ (BOLT 12 Step 2b, S76): the provider's own plain payment on an entry's hash, and how many blocks a payment may
+// be held before it reaches the wallet. Tests only.
+#[cfg(test)]
+#[allow(unused_mut)]
+mod lij_offer_jit_tests;
+#[cfg(test)]
+#[allow(unused_mut)]
+mod lij_async_tests;
 // LiJ (engine v403, S74): an incomplete payment in parts — listed, and returned for one hash by the wallet's own clock
 // (`lij_incomplete_mpp`, `lij_fail_incomplete_mpp` in channelmanager.rs). The tests of those two additions.
 #[cfg(test)]

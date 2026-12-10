@@ -159,7 +159,17 @@ pub fn lij_init() {
 /// (an incremental build that skipped WASM regen). Bump on every WASM rebuild.
 #[wasm_bindgen]
 pub fn wasm_build_version() -> String {
-    "phase11-v403".to_string()  // v403 (S74 Wed 2026-12-02, DP 16:11 a Lightning payment of 125,000 then 120,000 sats from a wallet on one provider to a wallet on the other: "failed … the 120k is showing held on the way despite both apps being open"; 17:00 "Full diagnosis please and how we will fix it"; 17:08 "Do all A, B, C and D all together now. I agree with the proposals. … Go" — docs/design/payments-in-parts/): A PAYMENT IN PARTS IS SIZED WITH EVERY FEE OF ITS ROUTES, IS NOT SENT WHEN ONE PART CANNOT LEAVE, AND A PART THAT ARRIVED ALONE GOES BACK IN MINUTES. THE CAUSE, FROM THE SENDING WALLET'S OWN RECORD: the plan sizes each part with room for the wallet's own provider's fee alone (fee_adjusted_deliverable_msat); the route crossed the second provider, with a fee of its own; part 1 (99,880 sats) had to carry 100,079,859 msat on a channel whose next HTLC could carry about 99,980,000, LDK refused that HTLC 102 ms after the hand-over and sent part 2 (20,120 sats), which then waited at the receiving wallet for a rest that never came. LDK returns such a part at its third timer tick; the engine gives a tick every 60 page ticks and the count starts again when the wallet is started again, so on a phone that iOS kept stopping the part stayed 54 minutes, until the wallet was kept on the screen for over four. (A) node.rs send_assembled_mpp: before the hand-over to LDK every part's HTLC (the path's fees and its amount, mpp_need_of_path) is held against its channel's two figures that LDK's send_htlc refuses by (next_outbound_htlc_limit_msat, next_outbound_htlc_minimum_msat — mpp_rooms, mpp_parts_that_cannot_leave); if one part cannot leave, NOTHING is sent. (B) send_mpp_from_responses: once the routes have answered, parts that do not fit are re-sized (mpp_refit_for_fees: the rate read from the largest part, each part's base its own; an over part cut to its channel, what comes off laid on the other channels, a channel's least respected; whole sats; the total unchanged) and the routes are asked again — two rounds at most (lij-wasm send_loop, fee_refits), then refused whole with the most that fits named. Parts that fit are sent exactly as before; one-provider payments are not touched. (C) patched LDK channelmanager.rs: lij_incomplete_mpp (reads), lij_fail_incomplete_mpp (returns one such payment through the library's own steps, reason MPPTimeout); lij-core parts_wait.rs + node.rs parts_look: every 5 ticks the incomplete incoming payments are written down with the clock time of their first part (storage key lij_parts_wait, so the time survives a restart) and one is returned when 180 seconds have passed by the clock AND the wallet has been connected for 15 seconds with no further part. The library's own third-tick rule is untouched. (D) the words: one part failed and another is out — "part of this payment could not be delivered; the rest is on its way back to you" with "returning":true in the result (payment_still_out), where it said "funds returned to you"; a refusal says nothing was sent. New call for the page: parts_waiting_json. NOT CHANGED: mpp_plan, mpp_single_fits, the "can send" figure, the single-path send, send_mpp_internal (the guard of A stands before it too; its parts carry no fee), the receiver's sizes (v368 — a set with several parts on one channel is checked by A and not re-sized), the heartbeat, the two route asks. Tests: lij-core 15 (v403_parts_fit_tests) + 12 (parts_wait); the library 6 (lij_parts_return_tests).
+    "phase11-v413".to_string()  // v413 (S76 Thu 2026-12-10, BOLT 12 Step 3, the PAYING side — DP 2026-12-09 16:22 "offline holds where the capital wasn't tied up beyond the payer's node", 22:03 "Agree on at most 3 days"; 2026-12-10 01:19 "continue on through 2, 3 and 4. Be careful"; docs/design/bolt12/step3-r3.md sections 3 and 4, step3-r5.md): A PAYMENT ON A STATIC INVOICE IS HELD AT THIS WALLET'S OWN PROVIDER UNTIL THE PAYEE'S WALLET OPENS. (1) offers.rs: a static invoice that answers one of this wallet's own requests is put aside (offers_stage0.rs — it is NOT handed to the library, whose own async sending this wallet could not move) and held against the request at the node's next look (Asks::static_back: for the same code as the request — the library's own test, lij_is_from_same_offer, a public door added to the library copy — and in date); the request itself is kept from the moment it is made (set_request), because the payment carries it inside; the payment's secret is 32 fresh random bytes picked here and its SHA-256 is the payment hash; OfferPay.held carries the secret, the request, the hold's blocks (HOLD_BLOCKS = 432, about 3 days) and the payee's routes for "a payment is waiting". TAKEN ONLY WHEN THIS WALLET'S PROVIDER HOLDS PAYMENTS (it serves lijox.offer_hold, read when the request is made): otherwise the static invoice is not used and the invoice that follows it is — the payment goes exactly as before v413. (2) node.rs: the hold's blocks are added where the wallet's own added blocks go (hide_ends — the last open hop's delta and what the payee is told); at the two single-route send sites a held payment goes out by the library's twin lij_send_async_with_route (added with v412) — every other payment reaches the unchanged send_payment_with_route lines; a held payment is never split (the shard site refuses it). (3) the send loop: the hold is asked of the provider BEFORE anything is sent (lijox.offer_hold; no plain yes — nothing is sent, in plain words); one try; the page is told it is held (the "held" event, "async": true) and the engine waits for the outcome as it does for a held payment; when it comes back the provider says how the hold ended (lijox.offer_hold_state: cancelled, ran out, sent on and refused, not taken). (4) for the page: offer_hold_cancel(payment_hash), offer_hold_state(payment_hash); offer_state says "held": true with "hold_blocks"; offer_ask_inside takes the static invoice that comes beside the invoice from a payee at this wallet's own provider. NOT CHANGED: every payment on an invoice (BOLT 11, a BOLT 12 invoice of today), the shard path, the route asks, the retry rules, the hold at a payee's provider.
+    // "phase11-v412".to_string()  // v412 (S76 Thu 2026-12-10, BOLT 12 Step 3, the RECEIVING side — DP 2026-12-09 17:49 "Way 2 sounds good.", 17:52 "Go with Step 3. Get it all done."; 2026-12-10 01:07 "Go on 1"; docs/design/bolt12/step3-r3.md section 2, step3-r5.md): THIS WALLET'S STATIC INVOICE, AND AN ASYNC PAYMENT ON IT IS TAKEN. (1) the library copy, the ONE changed place (ln/channelmanager.rs, the AsyncBolt12Offer arm — two lines added, none removed): when the library's own check of the payer's request fails, the payment is still taken if the multiple use invoice the request names is signed by one of THIS WALLET'S OWN keys for such invoices (way 2: the Step 2a signing key stays); added beside it: lij_set_own_offer_keys, lij_async_payment_paths, StaticInvoiceBuilder::lij_for_offer_with_keys, InvoiceRequest::lij_verify_as_own, BlindedMessagePath::lij_path_key_at_last, and — for the paying side, not called yet — lij_invoice_request_of and lij_send_async_with_route. (2) node.rs: the library is told the wallet's own keys (offer numbers 0 to 7) at every start; offer_recv_static makes the static invoice for the wallet's first code — signed with the code's key, good for 30 days, 144 blocks stated for the last hop, its routes for "a payment is waiting" ending AT THE PROVIDER (straight, and through the provider's channel node) with the path keys they arrive with there; offer_recv_static_due / _handed / offer_recv_note_async; the state says `async` and `static_made_at`. (3) offers_recv.rs: waiting_routes, static_made_from, static_due; three fields of the record, not written while empty. (4) this file: offer_recv_sync notes the helper's word (`async`, `static_until`) and, after a sync that went through, hands a due static invoice over (lijox.offer_static); what the sync answers is unchanged. NO SENDING LINE AND NO LINE OF THE PAYMENT ARMS IS CHANGED: an async payment arrives with its secret and is taken by the arm that takes a payment with a secret today. Library tests ln/lij_async_tests.rs (5); lij-core offers_recv v412 and the node-level test.
+    // "phase11-v411".to_string()  // v411 (S76 Wed 2026-12-09, BOLT 12 Step 2b — DP 11:40 "Go on 2b. All the way to the end."; docs/design/bolt12/step2b-r2.md, -r3.md): A PAYMENT ON THIS WALLET'S CODE OPENS A NEW CHANNEL WHEN THE WALLET HAS NO ROOM FOR IT (also a wallet with no channel, D15). The provider holds the payer's payment, opens the channel and sends its own plain payment on the entry's hash for the invoice's amount less its opening fee. (1) offers_recv.rs: the wallet user's switch (On unless turned Off) and fee limit (10,000 sats unless set, D12) and the helper's word in RecvStore; `decide` takes the fee — ONLY the provider's own plain payment may be under the invoice's amount, by the fee the helper's record states, within the limit; `issued_for` reads `jit_fee_msat` and `index`. (2) node.rs: each stock entry carries the payment address value the library gave for its hash; a wallet with no channel hands entries with no route; offer_recv_check lets a wallet with no channel have the code where a payment may open one; EXISTING PAYMENT CODE — ONE BRANCH ADDED to the arm that handles a payment on a hash the library holds no secret for, after its searches and before the payment would go back: the hash is looked for among the wallet's last 512 entry numbers and, found, the payment waits for its amount check as in 2a (a restored wallet its helper has not answered yet: the number is read from the helper's record). (3) FOUND WHILE BUILDING, 2a's ROUTES: they stated the library's least, 42 blocks, for the last hop, and the library refuses a payment whose last block is 40 or fewer ahead — a payment held for a closed wallet for more than a block or two arrived too late unless its payer added blocks. The routes now state 144 (the figure beside the route; nothing in its hidden part changes), and a stock made before is made again once (`made_from` ends in v2). Shown in the library copy: lij_offer_jit_tests.rs (4 tests). No library line changed.
+    // "phase11-v410".to_string()  // v410 (S76 Wed 2026-12-09, BOLT 12 Step 2a, round 6 — DP 07:30 "D16 Agreed … D18 Agreed … Yes"; 08:25 "Keep going. Get 2 done"): THIS WALLET'S CODES FOR AN AMOUNT AND A MEMO. offers_recv::build_code — the first code's signing key and routes, the amount, the memo as the description, and in the metadata record the check value the provider's helper answers it by (lijox-offers 0.2.0; the same bytes as offers-core's code_make, held to a code the core made); Node::offer_recv_code (nothing asked, nothing kept: the same inputs give the same code), offer_is_mine (a wallet does not pay itself), the state's `codes` (the helper's own word at each sync). NO payment line is changed: a payment on such a code arrives on the wallet's stock like any other and is taken by the same check. docs/design/bolt12/step2a-r6.md.
+    // "phase11-v409".to_string()  // v409 (S76 Wed 2026-12-09, BOLT 12 Step 2a, Build 3 — DP 00:05 "Go on the builds. and release it when done."; 02:22 "Go on next (Build 3). Get it done."; docs/design/bolt12/step2a-r3.md section 5, -r4.md): THIS WALLET'S OWN OFFER, PAID WHILE THE WALLET IS CLOSED. The wallet makes an offer signed by a key derived for it (no node's key) whose routes for the ask end at the provider, and a stock of entries — a payment hash whose secret stays on the phone, with a ready-made hidden payment route; the provider's offers helper issues invoices on them (lijox.offer_put / offer_entries / offer_issued, adapter 0.150.1, helper 0.1.2). A payment that arrives on an entry WAITS for its amount check and is taken only when at least the invoice's amount arrived. A payer at the same provider asks inside the Lightning connection (lijox.offer_invoice). The library copy: three ADDED functions (lij_ending_at, lij_create_blinded_payment_paths, lij_payment_paths_for_hash). EXISTING PAYMENT CODE: one added arm in the event pass (such a payment is neither taken nor sent back there).
+    // "phase11-v408".to_string()  // v408 (S76 Wed 2026-12-09, BOLT 12 Step 2a, Build 1 — DP 00:05 "D9: Yes … Go on the builds. and release it when done."; docs/design/bolt12/step2a-r3.md section 4): THE TEST SWITCH IS GONE — every wallet tells its provider the one optional feature "takes onion messages" and takes and sends them. Out: the switch (offers_stage0 set_on / is_on, lij-wasm set_bolt12_test), Stage 0's drop (arm, fire, the line in connect_to_peer that kept a wallet away), the test calls bolt12_stage0_arm_drop / _make_offer / _request_invoice, the BOLT12_TEST_OFF refusal of offer_ask. The Record stays (D9). No send, receive, hold or channel line is changed.
+    // "phase11-v407".to_string()  // v407 (S76 Tue 2026-12-08, BOLT 12 Step 1 — DP 06:51 "Fold it in now and test it well … 1a and 1b together"; 06:56 "Be thoughtful on your work; you are touching a lot of payment rails"; 08:35 "Go."; docs/design/bolt12/step1-r2.md): (1) A WALLET PAYS AN OFFER THROUGH ITS ONE SEND PATH, behind the BOLT 12 (test) switch. Every send function that parsed the invoice text reads it in ONE place (pay_text): for an invoice the same expressions, moved; for the handle of an offer's invoice (offerpay:<request id>) a plain payment to the first node of the chosen hidden route. Directly before a route is handed to the library the hidden end is put on (exact amounts; 42 added blocks; the true parameters) — for an invoice that step does nothing. Shards, the fit to each channel and the refusals are the existing code. The ask takes a quantity and a note. (2) 1b: offer_reach (the provider's lijox.onion_peers / lijox.onion_connect, adapter 0.149.0) and routes back that start at the provider's channel nodes. (3) THE SWEEP ID REPAIR (DP 05:46 "the wrong sweepID fix — do that in the next engine build"): a closed channel's "Sweep tx" is the transaction that pays this wallet's own on-chain address, looked for once the sweeper has sent it; a record that named another transaction is put right. (4) The Record: "the connection is back" and the arrival of a Lightning payment for this wallet's offer.
+    // "phase11-v406".to_string()  // v406 (S76 Mon 2026-12-07, DP 21:31 an alert "60,382 sats returning from Lightning * soon" on a wallet whose two closes by force were 6 and 7 days old; 22:36 "Go on the fixes. Make sure you don't break anything."): THE SWEEPER IS ASKED. Since the move to library 0.2 (S45/S46) the sweeper builds and sends its spend only inside regenerate_and_broadcast_spend_if_necessary, which the library's own background program calls on a timer; this engine has its own loop and never called it, so an output of this wallet's OWN close transaction (the only kind that needs a sweep) stayed "pending_broadcast" for good. Seen on the chain (both outputs unspent) and in the wallet's report (the sweeper at the newest block, two outputs pending, the broadcaster empty, the wallet's own trial of the spend OK). Now background_tick asks every 30 ticks (lij_core::sweeper::ask_sweep, sweep_ask_due — the library's own interval); the library sends at most once per output per block and nothing for a wallet with no such output. Nothing else changed. Tests: node::v406_sweep_tests (a real node's sweeper, keys, storage and broadcaster through background_tick).
+    // "phase11-v405".to_string()  // v405 (S76 Mon 2026-12-07, DP 19:20 "BOLT 12 is GO. 1. Go for Stage 0"; 19:53 "I prefer it live, not in a test branch … merge the BOLT-12 work to main now, or is that too risky?" — docs/design/bolt12/stage0-r1.md, -r2.md): BOLT 12 STAGE 0'S TEST PARTS, BEHIND A SWITCH THAT IS OFF. 1 offers_stage0.rs: the library's onion messenger stands in the peer manager's onion-message slot behind SwitchedOnion; the switch (set_bolt12_test, read once when the peer manager is made) is OFF unless the wallet's user turns "BOLT 12 test" on in Dials. Off, the engine is as v404 on the wire: no new feature told to the provider, no onion message taken or sent, the messenger's timer and events not run, every test call refused with BOLT12_TEST_OFF. 2 On: a router of our own for onion messages (the library's sends straight to the destination's first node; a LiJ wallet connects to its provider only, so the path is the provider, then that node), a recorder in front of the channel manager as the offers handler, and the test calls — make an offer, ask an offer for an invoice (the invoice that comes back is recorded and NOT paid: manually_handle_bolt12_invoices, Event::InvoiceReceived, then given up), the record, each channel's facts for a hidden route, and test 2's drop (after this wallet gives an invoice its connection is dropped and connect_to_peer refuses for up to 120 s, so the payment meets the adapter's own hold). No payment code and no channel code is changed. lij-core tests: the question out through a forwarding node and its answer back; the library's own router hands the provider nothing; the switch off tells no feature and passes nothing.
+    // "phase11-v404".to_string()  // v404 (S76 Mon 2026-12-07, DP 12:45 "Go on repairs as recommended (1, 3, 4 and 8)"; 12:57 "go on the three rounds, the findin1 defaults and doing it all with one engine release"; 13:50 "Go on F and continue" — docs/design/public-keys/public-keys-repair-r1/-r2/-r3.md, docs/design/black-start/kit-write-word-r1.md; the public key review of 12-07, findings 1 and 8): (1) THE BACKUP KEY. The key that named and signed for a wallet's cloud copy was the key at m/525h, whose private half is the seed the Lightning library builds every Lightning key from; its public half went out with every backup request. A wallet now has a backup key of its own (HKDF over the master secret under its own salt; the parent of nothing); a copy's name is sha256 of its public half; the challenge is asked for by that name in a body. A WALLET FROM BEFORE v404 MOVES at its first cloud request: it asks the store, by a hash, what is held under the old name, and where a copy is held sends one request signed by both keys — the store renames what it holds and leaves a pointer under the old name, so nothing is uploaded, the copy's number goes on unbroken, and a second phone on an older build is still told the newest number. Until the store takes the move the wallet goes on under the old key exactly as v403 did. A wallet made by v404 is born on its backup key. A restore asks under the backup key, then (by the hash) the old name. The copy's label is the name once moved. pull_backup (the key in an address; never called) is gone; a log line no longer prints the m/525h public key. (2) THE WRITE WORD: black_start_write_word(holder) — a word for each holder of the Black start kit, made by a hash from the 12 words (the page sends it; the holders' rule is adapter 0.148.0). NOT CHANGED: the Lightning library's seed (m/525h, as ever — it cannot change without new channels); what a copy holds and how it is encrypted; the upload's guard; any payment code.
+    // "phase11-v403".to_string()  // v403 (S74 Wed 2026-12-02, DP 16:11 a Lightning payment of 125,000 then 120,000 sats from a wallet on one provider to a wallet on the other: "failed … the 120k is showing held on the way despite both apps being open"; 17:00 "Full diagnosis please and how we will fix it"; 17:08 "Do all A, B, C and D all together now. I agree with the proposals. … Go" — docs/design/payments-in-parts/): A PAYMENT IN PARTS IS SIZED WITH EVERY FEE OF ITS ROUTES, IS NOT SENT WHEN ONE PART CANNOT LEAVE, AND A PART THAT ARRIVED ALONE GOES BACK IN MINUTES. THE CAUSE, FROM THE SENDING WALLET'S OWN RECORD: the plan sizes each part with room for the wallet's own provider's fee alone (fee_adjusted_deliverable_msat); the route crossed the second provider, with a fee of its own; part 1 (99,880 sats) had to carry 100,079,859 msat on a channel whose next HTLC could carry about 99,980,000, LDK refused that HTLC 102 ms after the hand-over and sent part 2 (20,120 sats), which then waited at the receiving wallet for a rest that never came. LDK returns such a part at its third timer tick; the engine gives a tick every 60 page ticks and the count starts again when the wallet is started again, so on a phone that iOS kept stopping the part stayed 54 minutes, until the wallet was kept on the screen for over four. (A) node.rs send_assembled_mpp: before the hand-over to LDK every part's HTLC (the path's fees and its amount, mpp_need_of_path) is held against its channel's two figures that LDK's send_htlc refuses by (next_outbound_htlc_limit_msat, next_outbound_htlc_minimum_msat — mpp_rooms, mpp_parts_that_cannot_leave); if one part cannot leave, NOTHING is sent. (B) send_mpp_from_responses: once the routes have answered, parts that do not fit are re-sized (mpp_refit_for_fees: the rate read from the largest part, each part's base its own; an over part cut to its channel, what comes off laid on the other channels, a channel's least respected; whole sats; the total unchanged) and the routes are asked again — two rounds at most (lij-wasm send_loop, fee_refits), then refused whole with the most that fits named. Parts that fit are sent exactly as before; one-provider payments are not touched. (C) patched LDK channelmanager.rs: lij_incomplete_mpp (reads), lij_fail_incomplete_mpp (returns one such payment through the library's own steps, reason MPPTimeout); lij-core parts_wait.rs + node.rs parts_look: every 5 ticks the incomplete incoming payments are written down with the clock time of their first part (storage key lij_parts_wait, so the time survives a restart) and one is returned when 180 seconds have passed by the clock AND the wallet has been connected for 15 seconds with no further part. The library's own third-tick rule is untouched. (D) the words: one part failed and another is out — "part of this payment could not be delivered; the rest is on its way back to you" with "returning":true in the result (payment_still_out), where it said "funds returned to you"; a refusal says nothing was sent. New call for the page: parts_waiting_json. NOT CHANGED: mpp_plan, mpp_single_fits, the "can send" figure, the single-path send, send_mpp_internal (the guard of A stands before it too; its parts carry no fee), the receiver's sizes (v368 — a set with several parts on one channel is checked by A and not re-sized), the heartbeat, the two route asks. Tests: lij-core 15 (v403_parts_fit_tests) + 12 (parts_wait); the library 6 (lij_parts_return_tests).
     // "phase11-v402".to_string()  // v402 (S74 Wed 2026-12-02, DP 2026-12-01 15:42 "let's also check the sending delays"; 12-02 08:49 "What is your proposal for engine v402"; 09:39 "Go."): AN ARRIVED PAYMENT IS CLAIMED BY THE SAME PASS. Seen on four payments between his two phones (the receiving wallet's console tape against its provider's journal): the payment lay 0.42, 0.15, 0.89 and 0.21 s in the receiving wallet before the wallet claimed it. Read: the library makes a received payment's PaymentClaimable while it processes the waiting HTLCs; the event pass (node.rs process_channel_events) read the events first and processed the HTLCs last, so the PaymentClaimable was made at the end of the pass that followed the payment's bytes and the claim waited for the next pass -- the next inbound bytes or the 1-second tick. The change, one call in that one function: the waiting HTLCs are also processed BEFORE the events are read; the call at the end stays (it sends back what the pass fails). Events are handled in the order they were handled before; no persistence step is moved; the sending side is not changed. A payment the wallet fails back (v228) is failed back by the same pass too. Library copy: tests only (lij_claim_same_pass_tests.rs: the old order against the new on a payment, on a payment failed back, and on a payment over a channel just opened without confirmations).
     // "phase11-v401".to_string()  // v401 (S73 Tue 2026-12-01, DP 07:53: a channel of his closed by force by the library in the night, "Funding transaction was un-confirmed. Locked at 1 confs, now have 0 confs."; 09:36 "Discuss before finalising"; 09:45 "Yes, Part 1 = ok"): ON THE INDEPENDENT LANE A CHANNEL'S FUNDING ABOVE THE LIBRARY'S NEWEST BLOCK WAITS. Seen in the close tape: at the start the library stood at 978,210; the walker of closed channels found a move's old channel closed in 978,213 and handed the closing transaction over -- it is also the new channel's funding, the provider asks 1 confirmation, the channel was open at once; the walker's next find, an older close in 978,121, made the library re-check every channel at 978,210: 0 confirmations, closed by force. The rule (chain_coordinator.rs ingest_independent_confirmation; IndependentConfirmation.opens_channel / .library_best; event FundingHeldAboveBest): a funding above the library's newest block is not handed over and not recorded on this lane; the provider's lane gives the block first (v231) and this lane tries again. Both callers: the funding heal, and the walker when the spend funds one of the wallet's channels. No block number is taken from this lane (the walker's block number is one server's answer). Closes that open nothing go as before. Library copy: tests only (lij_close_into_tests.rs: the given-up move's list; the 1-confirmation rule, three tests).
     // "phase11-v400".to_string()  // v400 (S73 Mon 2026-11-30, DP 2026-11-27 12:12 "on first setup of a wallet the user will must choose which LSP, no default"; 11-28 21:40 "Go on all of these now"; 11-30 "Continue with the rest" — docs/design/first-provider/first-provider-r1.md): NO DEFAULT PROVIDER. auto_select_lsp gives a wallet with no kept choice and no channel NO provider (v224's "every fresh wallet starts on LiJ-Node" and its "top viable listing" fall-back are gone, with the constant); such a wallet reads no registry at its start. A product built with its own provider still names it (preferred_lsp_pubkey). lsp::needs_provider_choice is the rule (tested); provider_choice_json tells the page {needs_choice, known, kept_choice, channels, active}. A wallet with a kept choice or a channel starts exactly as before.
@@ -348,6 +358,8 @@ impl lij_core::progress::RestoreProgress for PageProgress {
     }
 }
 fn arm_restore_progress() { lij_core::progress::set_sink(Some(std::rc::Rc::new(PageProgress))); }
+// v408 (S76 Wed 2026-12-09, DP 00:05): `set_bolt12_test` stood here — the test switch is gone; every wallet takes and
+// sends onion messages (lij-core offers_stage0.rs, OnionSlot).
 #[wasm_bindgen]
 pub fn set_offline_start(v: bool) {
     OFFLINE_START.store(v, std::sync::atomic::Ordering::Relaxed);
@@ -510,12 +522,32 @@ pub static BACKUP_CONFLICT: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 // ── v380 (S71 Fri 2026-11-20, incident 2026-11-20 finding A): ONE UPLOAD, WITH THE PHONE'S OWN UNANSWERED UPLOADS KNOWN.
 // backup_now and maybe_backup both send through this. The steps are lij_core::storage::upload_copy (compiled and
 // tested off the browser); here only BACKUP_CONFLICT is kept in step with what it found. ──
+/// v404 (docs/design/public-keys/public-keys-repair-r3.md §3): settle which backup key this wallet uses, before a cloud
+/// request — lij_core::storage::backup_settle_identity (compiled and tested off the browser). Nothing is asked in an
+/// offline start or with the cloud copy switched off: the wallet then stays as it is until a start that may ask.
+async fn settle_backup_identity(client: &lij_core::storage::KvBackupClient, signer: &lij_core::key::RootKey) {
+    if signer.backup_is_moved() { return; }
+    if OFFLINE_START.load(std::sync::atomic::Ordering::Relaxed) || BACKUP_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        // the mark alone needs no request
+        if lij_core::storage::backup_moved_mark(&LocalStorage) { signer.set_backup_moved(); }
+        return;
+    }
+    let cloud = lij_core::storage::WalletIdentityCloud { client, root: signer };
+    let how = lij_core::storage::backup_settle_identity(&LocalStorage, &cloud, signer).await;
+    log::info!("[v404] backup key settled: {how}");
+}
+
 async fn upload_copy(
     blob: lij_core::storage::StateBlob,
     signer: &lij_core::key::RootKey,
     sinks: &[lij_core::storage::BackupSink],
     client: &lij_core::storage::KvBackupClient,
 ) -> lij_core::storage::Uploaded {
+    // v404: which backup key this wallet uses is settled before the copy goes up (a wallet from before v404 moves at
+    // its first cloud request — nothing is uploaded for the move itself), and the copy's label is that key's.
+    settle_backup_identity(client, signer).await;
+    let mut blob = blob;
+    if let Ok(label) = signer.backup_label() { blob.pubkey_hex = label; }
     let cloud = lij_core::storage::WalletCloud { sinks, client, signer };
     let up = lij_core::storage::upload_copy(&LocalStorage, blob, &cloud).await;
     if up.ok > 0 || up.again {
@@ -627,6 +659,25 @@ async fn lijox_inside(inner: &Arc<WalletLock>, method: &str, params_json: &str, 
             let why = serde_json::from_str::<serde_json::Value>(&a.text).ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s.to_string())).unwrap_or_else(|| "refused by the provider".to_string());
             Some(Err(lij_core::error::LijError::Lsp(format!("HTTP {}: {}", a.status, why))))
         }
+    }
+}
+
+/// v413 (BOLT 12 Step 3, the paying side): HOW A HOLD ENDED, in the provider's own word, as a refusal code for the
+/// page: held_cancelled (the wallet user cancelled it), held_ran_out (the payee's wallet did not open in the hold's
+/// time), held_sent_on_refused (the provider let it go and it was refused on the way or by the payee),
+/// held_not_taken: <why> (the provider sent it back when it came in), held_returned (the provider gave no word).
+/// In every case the payment is back with this wallet.
+async fn hold_end_code(inner: &Arc<WalletLock>, hash_hex: &str) -> String {
+    let body = match lijox_inside(inner, "lijox.offer_hold_state", &serde_json::json!({ "payment_hash": hash_hex }).to_string(), 8_000).await {
+        Some(Ok(t)) => serde_json::from_str::<serde_json::Value>(&t).unwrap_or_else(|_| serde_json::json!({})),
+        _ => serde_json::json!({}),
+    };
+    match body.get("state").and_then(|s| s.as_str()).unwrap_or("") {
+        "cancelled" => "held_cancelled".to_string(),
+        "ran_out" => "held_ran_out".to_string(),
+        "let_go" => "held_sent_on_refused".to_string(),
+        "refused" => format!("held_not_taken: {}", lij_core::offers::plain_words(body.get("why").and_then(|w| w.as_str()).unwrap_or("the provider gave no reason"))),
+        _ => "held_returned".to_string(),
     }
 }
 
@@ -1642,6 +1693,7 @@ impl LijWalletHandle {
                     .map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
                 wallet.backup_client_and_signer()
             };
+            settle_backup_identity(&client, &*signer).await;   // v404
             let r = LijWallet::cloud_backup_info(&client, &*signer)
                 .await
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -1670,6 +1722,7 @@ impl LijWalletHandle {
                     .map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
                 wallet.backup_client_and_signer()
             };
+            settle_backup_identity(&client, &*signer).await;   // v404
             let r = LijWallet::cloud_backup_meta(&client, &*signer)
                 .await
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -1716,14 +1769,21 @@ impl LijWalletHandle {
     pub fn forget_cloud_backup(&self) -> js_sys::Promise {
         let inner = self.inner.clone();
         timed_promise("forget_cloud_backup", async move {
-            let (signer, sinks) = {
+            let ((signer, sinks), client) = {
                 let wallet = inner
                     .lock()
                     .map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
-                wallet.backup_sinks_and_signer()
+                (wallet.backup_sinks_and_signer(), wallet.backup_client_and_signer().0)
             };
             if sinks.is_empty() {
                 return Ok(JsValue::from_str("{\"ok\":true,\"forgotten\":0,\"existed\":false}"));
+            }
+            // v404: the forget is signed by the key in use. Asked for by the wallet user, so it is not held back by the
+            // cloud switch being off (that is when it is asked for); an offline start sends nothing, as before.
+            if !signer.backup_is_moved() && !OFFLINE_START.load(std::sync::atomic::Ordering::Relaxed) {
+                let cloud = lij_core::storage::WalletIdentityCloud { client: &client, root: &*signer };
+                let how = lij_core::storage::backup_settle_identity(&LocalStorage, &cloud, &*signer).await;
+                log::info!("[v404] backup key settled before the forget: {how}");
             }
             let mut ok = 0u32;
             let mut existed = false;
@@ -5012,6 +5072,8 @@ impl LijWalletHandle {
 
 /// v353: the payment hash of an invoice, hex, lowercased.
 fn payment_hash_hex_of(bolt11: &str) -> Option<String> {
+    // BOLT 12 Step 1: the handle of an offer's invoice (`offerpay:<request id>`) names the kept invoice's payment hash
+    if let Some(h) = lij_core::offers::handle_payment_hash(bolt11) { return h.map(hex::encode); }
     lij_core::invoice_facts::invoice_facts(bolt11).ok().map(|f| f.payment_hash.to_ascii_lowercase())
 }
 
@@ -5031,7 +5093,18 @@ async fn send_loop(
     amount_msat_override: Option<u64>,
 ) -> Result<JsValue, JsValue> {
     let max_retries = last_attempt;
+    // BOLT 12 Step 1: an offer's invoice carries its own amount — a typed amount never rides with the handle
+    let (amount_sats_override, amount_msat_override) = if lij_core::offers::handle_id(&bolt11).is_some() { (None, None) } else { (amount_sats_override, amount_msat_override) };
     let hash_hex = payment_hash_hex_of(&bolt11).unwrap_or_default();
+    // v413 (BOLT 12 Step 3, the paying side — docs/design/bolt12/step3-r3.md sections 3 and 4): A PAYMENT ON A STATIC
+    // INVOICE IS HELD AT THIS WALLET'S OWN PROVIDER until the payee's wallet opens. Some: what the provider is asked
+    // to hold (the payment hash, the amount, the hold's blocks, the payee's routes for "a payment is waiting").
+    // None — every other payment: nothing below that names `held_async` runs.
+    let held_async: Option<serde_json::Value> = {
+        let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+        let t = wallet.node().offer_hold_facts_json(&bolt11);
+        if t.is_empty() { None } else { serde_json::from_str(&t).ok() }
+    };
     lij_core::perf::send_mark(&hash_hex, if first_attempt > 1 { "more tries asked for" } else { "send called" });   // v379
     let mut mem = send_memory_get(&hash_hex).unwrap_or_else(|| SendMemory { started_ms: js_sys::Date::now(), ..Default::default() });
     mem.ended_ms = 0.0;
@@ -5073,6 +5146,10 @@ async fn send_loop(
                     // fall through to the single-path retry loop below.
                 }
                 Ok(lij_core::node::MppDecision::NoMppSupport) => {
+                    // v413: a held payment is one payment over one channel — said in its own words
+                    if held_async.is_some() {
+                        return Ok(payment_result_json(false, None, None, Some(lij_core::offers::refusal("held_needs_one_channel"))));
+                    }
                     emit(r#"{"phase":"no_mpp_support"}"#.to_string());
                     return Ok(payment_result_json(false, None, None, Some(
                         "recipient does not support split (MPP) payments — consolidate liquidity or request a smaller invoice".to_string())));
@@ -5471,7 +5548,7 @@ async fn send_loop(
                 };
                 // v368: no route for the whole amount, and the provider says the sizes that fit the receiving wallet's
                 // channels — nothing has been sent; go to the split path with those sizes over our own channels
-                if !dest_is_lsp && !refitted && route_answer_count(&response_text) == 0 {
+                if !dest_is_lsp && !refitted && held_async.is_none() && route_answer_count(&response_text) == 0 {   // v413: a held payment is never split
                     if let Some(sizes) = route_answer_parts_sats(&response_text) {
                         let fit = {
                             let wallet = inner.lock()
@@ -5514,6 +5591,37 @@ async fn send_loop(
                     if hold.get("active")?.as_bool()? { hold.get("cap_s")?.as_u64() } else { None }
                 })();
 
+                // v413 (BOLT 12 Step 3): THE HOLD IS ASKED FOR BEFORE ANYTHING IS SENT. The provider puts the payment
+                // hash on its list for THIS wallet (lijox.offer_hold); only a payment with that hash coming in from
+                // this wallet's own channel is then held there. No plain yes — the provider does not serve it, already
+                // holds as many as it allows for one wallet, or does not answer — and NOTHING IS SENT. With the yes,
+                // the payment below is one try, waited for as a held payment is (the hold's blocks at ten minutes each).
+                let lsp_hold_cap_s: Option<u64> = match held_async.as_ref() {
+                    None => lsp_hold_cap_s,
+                    Some(facts) => {
+                        let params = serde_json::json!({ "payment_hash": hash_hex, "amount_msat": facts["payee_msat"], "blocks": facts["blocks"], "waiting_routes": facts["waiting_routes"] }).to_string();
+                        let refused: Option<String> = match lijox_inside(&inner, "lijox.offer_hold", &params, 15_000).await {
+                            None => Some("hold_not_served".to_string()),
+                            Some(Err(e)) => {
+                                let t = e.to_string();
+                                Some(if t.contains("too_many_held") { "hold_too_many".to_string() }
+                                    else if t.contains("hold_not_served") || t.contains("unknown method") || t.contains("HTTP 404") { "hold_not_served".to_string() }
+                                    else { format!("hold_refused: {}", lij_core::offers::plain_words(&t)) })
+                            }
+                            Some(Ok(t)) => {
+                                if serde_json::from_str::<serde_json::Value>(&t).ok().and_then(|v| v.get("ok").and_then(|o| o.as_bool())) == Some(true) { None }
+                                else { Some("hold_refused: the provider gave no plain yes".to_string()) }
+                            }
+                        };
+                        if let Some(code) = refused {
+                            log::warn!("[offer] the hold was not taken by the provider ({code}) — nothing is sent");
+                            emit(format!(r#"{{"phase":"hold_refused","attempt":{},"max_retries":{}}}"#, attempt, max_retries));
+                            mem.permanent = true; mem.ended_ms = js_sys::Date::now(); send_memory_put(&hash_hex, mem.clone());
+                            return Ok(payment_result_json_with_memory(&hash_hex, false, None, None, Some(lij_core::offers::refusal(&code))));
+                        }
+                        Some(facts["blocks"].as_u64().unwrap_or(lij_core::offers::HOLD_BLOCKS as u64).saturating_mul(600))
+                    }
+                };
                 lij_core::perf::send_mark(&hash_hex, "the provider answered");   // v379
                 // ── Phase 3: lock, apply (submit HTLC), get outcomes handle, release ──
                 let (apply_result, outcomes_handle) = {
@@ -5551,6 +5659,11 @@ async fn send_loop(
                         r#"{{"phase":"sync_reject","attempt":{},"max_retries":{}}}"#,
                         attempt, max_retries
                     ));
+                    if held_async.is_some() {   // v413: one try — nothing went out, and the provider's list is cleared
+                        let _ = lijox_inside(&inner, "lijox.offer_hold_cancel", &serde_json::json!({ "payment_hash": hash_hex }).to_string(), 8_000).await;
+                        mem.ended_ms = js_sys::Date::now(); send_memory_put(&hash_hex, mem.clone());
+                        return Ok(payment_result_json_with_memory(&hash_hex, false, None, None, last_error));
+                    }
                     if attempt >= max_retries {
                         mem.ended_ms = js_sys::Date::now(); send_memory_put(&hash_hex, mem.clone());
                         return Ok(payment_result_json_with_memory(&hash_hex, false, None, None, last_error));
@@ -5566,9 +5679,13 @@ async fn send_loop(
                 // grace; the upstream settle or watchdog-fail decides.
                 let wait_ms = match lsp_hold_cap_s {
                     Some(cap) => {
+                        if held_async.is_some() {   // v413: held at this wallet's OWN provider — the page says so, with Cancel
+                            emit(format!(r#"{{"phase":"held","attempt":{},"cap_s":{},"async":true}}"#, attempt, cap));
+                        } else {
                         emit(format!(
                             r#"{{"phase":"held","attempt":{},"cap_s":{}}}"#,
                             attempt, cap));
+                        }
                         cap.saturating_add(60) * 1000
                     }
                     None => 30000,
@@ -5629,6 +5746,12 @@ async fn send_loop(
                             attempt, max_retries, scid_str, is_permanent
                         ));
 
+                        if held_async.is_some() {   // v413: the provider that held it says how the hold ended
+                            let how = hold_end_code(&inner, &hash_hex).await;
+                            log::warn!("[offer] the held payment came back: {how}");
+                            mem.held = true; mem.ended_ms = js_sys::Date::now(); send_memory_put(&hash_hex, mem.clone());
+                            return Ok(payment_result_json_with_memory(&hash_hex, false, None, None, Some(lij_core::offers::refusal(&how))));
+                        }
                         if lsp_hold_cap_s.is_some() {
                             // Held payments never retry: the failure IS the
                             // hold's verdict (recipient stayed offline past
@@ -5710,6 +5833,12 @@ async fn send_loop(
                                 outcomes_handle.lock().unwrap().remove(&payment_id);
                             }
                             continue;
+                        }
+                        if held_async.is_some() {   // v413: as above — the provider says how the hold ended
+                            let how = hold_end_code(&inner, &hash_hex).await;
+                            log::warn!("[offer] the held payment failed ({reason}): {how}");
+                            mem.held = true; mem.ended_ms = js_sys::Date::now(); send_memory_put(&hash_hex, mem.clone());
+                            return Ok(payment_result_json_with_memory(&hash_hex, false, None, None, Some(lij_core::offers::refusal(&how))));
                         }
                         log::warn!("[Phase10b-retry] PaymentFailed (terminal): {}", reason);
                         emit(format!(
@@ -5907,9 +6036,12 @@ impl LijWalletHandle {
             if internal {
                 let policy_seen = lij_core::node::LSP_FEE_SEEN
                     .load(std::sync::atomic::Ordering::Relaxed);
+                // BOLT 12 Step 1: an offer's invoice whose hidden route starts at the provider — no open route's fee,
+                // the hidden route's fee is the whole fee; the amount shown is the payee's (an invoice: 0 and unchanged)
+                let (amount_msat, fee_msat) = lij_core::node::offer_quote_view(&bolt11, amount_msat, 0);
                 return Ok(JsValue::from_str(&format!(
-                    r#"{{"fee_msat":0,"fee_sats":0,"amount_msat":{},"policy_seen":{},"synth":false,"internal":true}}"#,
-                    amount_msat, policy_seen)));
+                    r#"{{"fee_msat":{},"fee_sats":{},"amount_msat":{},"policy_seen":{},"synth":false,"internal":true}}"#,
+                    fee_msat, (fee_msat + 999) / 1000, amount_msat, policy_seen)));
             }
             let response_text = provider_route_build(&inner,   // v384
                 &prep.url, &route_macaroon_hex, &prep.request_body).await
@@ -5921,6 +6053,9 @@ impl LijWalletHandle {
                 .unwrap_or(false);
             let policy_seen = lij_core::node::LSP_FEE_SEEN
                 .load(std::sync::atomic::Ordering::Relaxed);
+            // BOLT 12 Step 1: an offer's invoice — the amount shown is the payee's, the fee the open route's and the
+            // hidden route's together (an invoice: both unchanged)
+            let (amount_msat, fee_msat) = lij_core::node::offer_quote_view(&bolt11, amount_msat, fee_msat);
             Ok(JsValue::from_str(&format!(
                 r#"{{"fee_msat":{},"fee_sats":{},"amount_msat":{},"policy_seen":{},"synth":{}}}"#,
                 fee_msat, (fee_msat + 999) / 1000, amount_msat, policy_seen, synth)))
@@ -7289,6 +7424,418 @@ impl LijWalletHandle {
         wallet.node().black_start_fingerprint_json().map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
+    /// v404 (the public key review, finding 8): the write word this wallet's Black start kit carries to ONE holder —
+    /// node::black_start_write_word. `holder_pubkey_hex`: that holder's node public key. Read-only; nothing is stored.
+    #[wasm_bindgen]
+    pub fn black_start_write_word(&self, holder_pubkey_hex: &str) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() {
+            Ok(w) => w,
+            Err(_) => return Err(JsValue::from_str("WALLET_BUSY")),
+        };
+        wallet.node().black_start_write_word(holder_pubkey_hex).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    // ── v405, BOLT 12 STAGE 0 had the test panel's calls here (arm the drop, make a test offer). v408 took them out
+    //    with the test switch; the Record's two calls stay below. ──
+
+    // ── BOLT 12 Step 1 (prepared, not released; docs/design/bolt12/step1-r1.md) ──
+
+    /// What an offer says (JSON): payable or why not, description, issuer, amount, expiry, the first node(s).
+    #[wasm_bindgen]
+    pub fn offer_facts(&self, text: &str) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        Ok(wallet.node().offer_facts_json(text))
+    }
+
+    /// BOLT 12 Step 1, 1b: BEFORE AN OFFER IS ASKED — is the provider connected to the offer's first node? Asks the
+    /// provider for its peers that take onion messages (`lijox.onion_peers`, inside the Lightning connection) and,
+    /// when the first node is not among them, asks it ONCE to connect to that node (`lijox.onion_connect`), then
+    /// looks again. Resolves to JSON: `{"served":false}` when the provider in use has no such method (an adapter
+    /// before 0.149.0 — the ask then goes ahead as in Stage 0), else lij-core's `offer_reach_json` answer with
+    /// `"served":true`, `"connect_tried"` and, when a call failed, `"error"`. The wallet's lock is held only while
+    /// the answers are read.
+    #[wasm_bindgen]
+    pub fn offer_reach(&self, text: String) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        timed_promise("offer_reach", async move {
+            let read = |answer: Option<String>| -> Result<serde_json::Value, JsValue> {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                let view = wallet.node().offer_reach_json(&text, answer.as_deref());
+                Ok(serde_json::from_str::<serde_json::Value>(&view).unwrap_or_else(|_| serde_json::json!({})))
+            };
+            let peers = match lijox_inside(&inner, "lijox.onion_peers", "{}", 8_000).await {
+                None => return Ok(JsValue::from_str(r#"{"served":false}"#)),
+                Some(Err(e)) => {
+                    let mut v = read(None)?;
+                    v["served"] = true.into(); v["connect_tried"] = false.into(); v["error"] = e.to_string().into();
+                    return Ok(JsValue::from_str(&v.to_string()));
+                }
+                Some(Ok(t)) => t,
+            };
+            let mut v = read(Some(peers))?;
+            v["served"] = true.into();
+            v["connect_tried"] = false.into();
+            let connect_to = v.get("connect_to").and_then(|c| c.as_str()).map(|c| c.to_string());
+            if let Some(node) = connect_to {
+                v["connect_tried"] = true.into();
+                match lijox_inside(&inner, "lijox.onion_connect", &serde_json::json!({ "node": node }).to_string(), 25_000).await {
+                    Some(Ok(_)) => {
+                        // the provider's peers once more, now that it has connected
+                        match lijox_inside(&inner, "lijox.onion_peers", "{}", 8_000).await {
+                            Some(Ok(t)) => { v = read(Some(t))?; v["served"] = true.into(); v["connect_tried"] = true.into(); }
+                            Some(Err(e)) => { v["error"] = e.to_string().into(); }
+                            None => {}
+                        }
+                    }
+                    Some(Err(e)) => { v["error"] = e.to_string().into(); }
+                    None => { v["error"] = "the provider does not connect to nodes for its wallets".into(); }
+                }
+            }
+            Ok(JsValue::from_str(&v.to_string()))
+        })
+    }
+
+    // ── v409, BOLT 12 STEP 2a — THIS WALLET'S OWN OFFER, paid while the wallet is closed (docs/design/bolt12/
+    //    step2a-r3.md 5.5–5.7; lij-core offers_recv.rs). The provider is asked INSIDE the Lightning connection
+    //    (lijox.offer_entries / offer_put / offer_issued / offer_invoice, adapter 0.150.1 with its offers helper). ──
+
+    /// Where this wallet's own offer stands (JSON): can / why / offer / stock_is_current / waiting. Asks nobody.
+    #[wasm_bindgen]
+    pub fn offer_recv_state(&self) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        Ok(wallet.node().offer_recv_state_json())
+    }
+
+    /// v410 (step2a-r6.md): this wallet's code for an amount (msat; 0: the payer chooses) and a memo. Nothing is asked
+    /// of anyone; the same inputs give the same code. Errors: `offer_recv: no_offer` (no first code yet), and the
+    /// reasons the wallet cannot have a code at all.
+    #[wasm_bindgen]
+    pub fn offer_recv_code(&self, amount_msat: f64, memo: String) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        let msat = if amount_msat.is_finite() && amount_msat > 0.0 { amount_msat as u64 } else { 0 };
+        wallet.node().offer_recv_code(msat, &memo).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// v411 (Step 2b, D12): THE WALLET USER'S SWITCH "A payment to my multiple use invoice may open a new channel" and
+    /// their limit for the opening fee in sats (0 keeps the limit). Kept in the wallet; the next `offer_recv_sync`
+    /// hands them to the provider's helper. Resolves to the state (as `offer_recv_state`).
+    #[wasm_bindgen]
+    pub fn offer_recv_set_jit(&self, on: bool, fee_limit_sats: f64) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        let sats = if fee_limit_sats.is_finite() && fee_limit_sats > 0.0 { fee_limit_sats as u64 } else { 0 };
+        wallet.node().offer_recv_set_jit(on, sats).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// v410 (F2): is this code one this wallet made? False while the wallet is busy.
+    #[wasm_bindgen]
+    pub fn offer_is_mine(&self, text: String) -> bool {
+        match self.inner.try_lock() { Ok(w) => w.node().offer_is_mine(&text), Err(_) => false }
+    }
+
+    /// Is a payment waiting for its amount check? One atomic read — the page's tick asks this and nothing else while
+    /// nothing waits.
+    #[wasm_bindgen]
+    pub fn offer_recv_waits(&self) -> bool { lij_core::offers_recv::waits() }
+
+    /// What was issued for a payment taken on this wallet's offer — `{"amount_msat","note"}` — or "" (also when the
+    /// wallet is busy this instant).
+    #[wasm_bindgen]
+    pub fn offer_recv_paid(&self, hash_hex: &str) -> String {
+        match self.inner.try_lock() { Ok(w) => w.node().offer_recv_paid_json(hash_hex), Err(_) => String::new() }
+    }
+
+    /// KEEP THE PROVIDER'S HELPER SUPPLIED. In order: can this wallet have such a code (a usable channel, a provider
+    /// that passes onion messages and serves the calls) — else nothing is asked; what the helper holds for this wallet;
+    /// this wallet's offer (its own kept one; else the helper's when it is this wallet's — a restored wallet; else a
+    /// new one, registered with a full stock); the stock made again when what it was made from changed, or topped up
+    /// when fewer than 20 entries are free. Resolves with the state (as `offer_recv_state`) plus `synced` and, when
+    /// something stood in the way, `error`.
+    /// `make` false: when neither this wallet nor the helper holds an offer of this wallet's, NOTHING is made or handed
+    /// over (the wallet's user has not asked for such a code yet); true: the offer is made then.
+    #[wasm_bindgen]
+    pub fn offer_recv_sync(&self, make: bool) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        timed_promise("offer_recv_sync", async move {
+            // v412 (BOLT 12 Step 3): what the provider's helper said of static invoices at this sync — does it take one,
+            // and the end of the one it holds for this wallet (0: none)
+            let said: std::cell::Cell<(bool, u64)> = std::cell::Cell::new((false, 0));
+            let first: Result<JsValue, JsValue> = async {
+            use lij_core::offers_recv::{STOCK, TOP_UP_UNDER};
+            let state = |synced: bool, error: Option<String>| -> Result<JsValue, JsValue> {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                let mut v: serde_json::Value = serde_json::from_str(&wallet.node().offer_recv_state_json()).unwrap_or_else(|_| serde_json::json!({}));
+                v["synced"] = synced.into();
+                if let Some(e) = error { v["error"] = e.into(); }
+                Ok(JsValue::from_str(&v.to_string()))
+            };
+            let read = || -> Result<serde_json::Value, JsValue> {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                Ok(serde_json::from_str::<serde_json::Value>(&wallet.node().offer_recv_state_json()).unwrap_or_else(|_| serde_json::json!({})))
+            };
+            let prepare = |count: u32, helper_next: u64| -> Result<Result<serde_json::Value, String>, JsValue> {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                Ok(wallet.node().offer_recv_prepare(count, helper_next).map_err(|e| e.to_string())
+                    .map(|t| serde_json::from_str::<serde_json::Value>(&t).ok().and_then(|v| v.get("entries").cloned()).unwrap_or_else(|| serde_json::json!([]))))
+            };
+            let handed = || -> Result<(), JsValue> {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                wallet.node().offer_recv_stock_handed();
+                Ok(())
+            };
+            // 1. can this wallet have such a code at all?
+            // v411 (Step 2b, D15): a wallet that lacks ONLY a channel still asks its provider's helper (step 2) — the
+            // helper's word decides whether a payment on a code may open one, and with it the wallet can have the code.
+            let st = read()?;
+            let can = st.get("can").and_then(|c| c.as_bool()) == Some(true);
+            if !can && st.get("lacks_only_a_channel").and_then(|c| c.as_bool()) != Some(true) { return state(false, None); }
+            // 2. what the helper holds for this wallet
+            let held = match lijox_inside(&inner, "lijox.offer_entries", "{}", 10_000).await {
+                None => return state(false, Some("not_served".into())),
+                Some(Err(e)) => return state(false, Some(e.to_string())),
+                Some(Ok(t)) => serde_json::from_str::<serde_json::Value>(&t).unwrap_or_else(|_| serde_json::json!({})),
+            };
+            let helper_next = held.get("next_index").and_then(|n| n.as_u64()).unwrap_or(0);
+            // v410: the helper's own word on whether it answers a code for an amount and a memo (lijox-offers 0.2.0).
+            // v411: and on whether a payment on a code may open a new channel here (lijox-offers 0.3.0); its next
+            // entry number for this wallet is kept too (a restored wallet's own number is 0 until then).
+            {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                wallet.node().offer_recv_note_helper(held.get("codes").and_then(|c| c.as_bool()) == Some(true), held.get("jit").and_then(|c| c.as_bool()) == Some(true), helper_next);
+                // v412: the helper's word on static invoices (lijox-offers 0.4.0; a helper before it names neither)
+                let offered = held.get("async").and_then(|c| c.as_bool()) == Some(true);
+                said.set((offered, held.get("static_until").and_then(|n| n.as_u64()).unwrap_or(0)));
+                wallet.node().offer_recv_note_async(offered);
+            }
+            // v411: the wallet user's switch and fee limit go to the helper with everything handed over, and by
+            // themselves when the helper holds other values (a helper that names none in its answer is not sent any)
+            let settings: serde_json::Value = {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                serde_json::from_str(&wallet.node().offer_recv_settings_json()).unwrap_or_else(|_| serde_json::json!({}))
+            };
+            let with_settings = |mut v: serde_json::Value| -> serde_json::Value {
+                if let (Some(o), Some(set)) = (v.as_object_mut(), settings.as_object()) { for (k, x) in set { o.insert(k.clone(), x.clone()); } }
+                v
+            };
+            let settings_differ = held.get("jit_on").is_some() && (held.get("jit_on") != settings.get("jit_on") || held.get("fee_limit_msat") != settings.get("fee_limit_msat"));
+            let st = if can { st } else {
+                let again = read()?;
+                if again.get("can").and_then(|c| c.as_bool()) != Some(true) {
+                    // A WALLET WITH NO CHANNEL WHOSE USER TURNED THE SWITCH OFF cannot have the code — but its helper may
+                    // still hold its offer with the switch On, and would go on answering with invoices whose payment
+                    // opens a channel this wallet then refuses. The helper is told the switch before anything else.
+                    if settings_differ && held.get("has_offer").and_then(|b| b.as_bool()) == Some(true) {
+                        let _ = lijox_inside(&inner, "lijox.offer_entries", &with_settings(serde_json::json!({ "entries": [] })).to_string(), 10_000).await;
+                    }
+                    return state(false, None);
+                }
+                again
+            };
+            let helper_offer = held.get("offer").and_then(|o| o.as_str()).unwrap_or("").trim().to_string();
+            let has_offer = held.get("has_offer").and_then(|b| b.as_bool()).unwrap_or(false) && !helper_offer.is_empty();
+            let free = held.get("free").and_then(|n| n.as_u64()).unwrap_or(0).min(u32::MAX as u64) as u32;
+            // 3. this wallet's offer
+            let mut offer = st.get("offer").and_then(|o| o.as_str()).unwrap_or("").to_string();
+            if offer.is_empty() && has_offer {
+                let adopted = { let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?; wallet.node().offer_recv_adopt(&helper_offer) };
+                if adopted { offer = helper_offer.clone(); }
+            }
+            if offer.is_empty() && !make { return state(false, None); }
+            if offer.is_empty() || !has_offer || helper_offer != offer {
+                // the provider's channel nodes, for the route [channel node → provider] (without them the offer has its one route)
+                if let Some(Ok(t)) = lijox_inside(&inner, "lijox.onion_peers", "{}", 8_000).await { let _ = lij_core::offers_stage0::set_provider_peers(&t); }
+                let made = { let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?; wallet.node().offer_recv_make().map_err(|e| e.to_string()) };
+                let made: serde_json::Value = match made { Ok(t) => serde_json::from_str(&t).unwrap_or_else(|_| serde_json::json!({})), Err(e) => return state(false, Some(e)) };
+                let entries = match prepare(STOCK, helper_next)? { Ok(e) => e, Err(e) => return state(false, Some(e)) };
+                let params = with_settings(serde_json::json!({ "offer": made.get("offer").cloned().unwrap_or_default(), "secret": made.get("secret").cloned().unwrap_or_default(), "entries": entries })).to_string();
+                return match lijox_inside(&inner, "lijox.offer_put", &params, 20_000).await {
+                    Some(Ok(_)) => { handed()?; state(true, None) }
+                    Some(Err(e)) => state(false, Some(e.to_string())),
+                    None => state(false, Some("not_served".into())),
+                };
+            }
+            // 4. the stock: made again when what it was made from changed; topped up when fewer than 20 are free
+            let current = read()?.get("stock_is_current").and_then(|c| c.as_bool()) == Some(true);
+            if !current || free < TOP_UP_UNDER {
+                let count = if current { STOCK.saturating_sub(free).max(1) } else { STOCK };
+                let entries = match prepare(count, helper_next)? { Ok(e) => e, Err(e) => return state(false, Some(e)) };
+                let params = with_settings(serde_json::json!({ "entries": entries, "replace": !current })).to_string();
+                return match lijox_inside(&inner, "lijox.offer_entries", &params, 20_000).await {
+                    Some(Ok(_)) => { if !current { handed()?; } state(true, None) }
+                    Some(Err(e)) => state(false, Some(e.to_string())),
+                    None => state(false, Some("not_served".into())),
+                };
+            }
+            // v411: nothing else was due — the wallet user's switch or limit alone, when the helper holds other values
+            if settings_differ {
+                let params = with_settings(serde_json::json!({ "entries": [] })).to_string();
+                return match lijox_inside(&inner, "lijox.offer_entries", &params, 10_000).await {
+                    Some(Ok(_)) => state(true, None),
+                    Some(Err(e)) => state(false, Some(e.to_string())),
+                    None => state(false, Some("not_served".into())),
+                };
+            }
+            state(true, None)
+            }.await;
+            // v412 (BOLT 12 Step 3 — docs/design/bolt12/step3-r3.md section 2, step3-r5.md): THE STATIC INVOICE. After a
+            // sync that went through, at a provider whose helper takes one: made again when it is due (never made, a
+            // day old, the channel or the provider's channel node changed, or the helper holds none with two days
+            // left) and handed over inside the Lightning connection (lijox.offer_static). A wallet with no usable
+            // channel makes none. Nothing of the sync above depends on it: what it answers is what the page gets.
+            let synced = first.as_ref().ok().and_then(|v| v.as_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .map(|v| v.get("synced").and_then(|s| s.as_bool()) == Some(true)).unwrap_or(false);
+            let (offered, helper_until) = said.get();
+            if synced && offered {
+                let due = { let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?; wallet.node().offer_recv_static_due(helper_until) };
+                if due {
+                    let made = { let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?; wallet.node().offer_recv_static().map_err(|e| e.to_string()) };
+                    match made {
+                        Ok(t) => {
+                            let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_else(|_| serde_json::json!({}));
+                            let params = serde_json::json!({ "static_invoice": v.get("static_invoice").cloned().unwrap_or_default(), "path_keys": v.get("path_keys").cloned().unwrap_or_else(|| serde_json::json!([])) }).to_string();
+                            match lijox_inside(&inner, "lijox.offer_static", &params, 20_000).await {
+                                Some(Ok(_)) => {
+                                    let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                                    wallet.node().offer_recv_static_handed(v.get("made_from").and_then(|m| m.as_str()).unwrap_or(""));
+                                    log::info!("[v412] this wallet's static invoice was handed to the provider's helper");
+                                }
+                                Some(Err(e)) => log::warn!("[v412] the provider's helper did not take the static invoice: {e}"),
+                                None => log::warn!("[v412] this provider does not serve lijox.offer_static"),
+                            }
+                        }
+                        Err(e) => log::info!("[v412] no static invoice now: {e}"),
+                    }
+                }
+            }
+            first
+        })
+    }
+
+    /// THE AMOUNT CHECK of each payment that waits on this wallet's offer: the helper's record for its hash is asked
+    /// (lijox.offer_issued) and the engine takes the payment or sends it back (offer_recv_take). Resolves with
+    /// `[{"hash", "taken"|"ask_again"|"sent_back": true, …}]` — empty when nothing waits.
+    #[wasm_bindgen]
+    pub fn offer_recv_settle(&self) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        timed_promise("offer_recv_settle", async move {
+            let waiting: Vec<String> = {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                serde_json::from_str::<serde_json::Value>(&wallet.node().offer_recv_waiting_json()).ok()
+                    .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|w| w.get("hash").and_then(|h| h.as_str()).map(|h| h.to_string())).take(10).collect()))
+                    .unwrap_or_default()
+            };
+            let mut out: Vec<serde_json::Value> = Vec::new();
+            for h in waiting {
+                let body = match lijox_inside(&inner, "lijox.offer_issued", &serde_json::json!({ "hash": h }).to_string(), 8_000).await { Some(Ok(t)) => t, _ => String::new() };
+                let took = { let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?; wallet.node().offer_recv_take(&h, &body).map_err(|e| e.to_string()) };
+                let mut v: serde_json::Value = match took { Ok(t) => serde_json::from_str(&t).unwrap_or_else(|_| serde_json::json!({})), Err(e) => serde_json::json!({ "error": e }) };
+                v["hash"] = h.into();
+                out.push(v);
+            }
+            Ok(JsValue::from_str(&serde_json::Value::Array(out).to_string()))
+        })
+    }
+
+    /// D8 — ASK AN OFFER OF A WALLET AT THIS WALLET'S OWN PROVIDER, inside the Lightning connection. Resolves with the
+    /// request's id when the provider answered there (an invoice, checked and kept for Review — or a refusal in the
+    /// payee's words; `offer_state` says which), and with "" when this offer is not such a case or the provider gave no
+    /// answer there: the page then asks by onion message (`offer_ask`). Rejects with "offer:<code>" as `offer_ask` does.
+    #[wasm_bindgen]
+    pub fn offer_ask_inside(&self, text: String, amount_msat: f64, quantity: f64, note: String) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        timed_promise("offer_ask_inside", async move {
+            let begun = {
+                let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+                wallet.node().offer_ask_inside_begin(&text, amount_msat.max(0.0) as u64, quantity.max(0.0) as u64, &note).map_err(|e| JsValue::from_str(&e.to_string()))?
+            };
+            let Some(begun) = begun else { return Ok(JsValue::from_str("")) };
+            let begun: serde_json::Value = serde_json::from_str(&begun).unwrap_or_else(|_| serde_json::json!({}));
+            let id = begun.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            let request = begun.get("request").and_then(|r| r.as_str()).unwrap_or("").to_string();
+            let answer = lijox_inside_raw(&inner, None, "lijox.offer_invoice", &serde_json::json!({ "request": request }).to_string(), 15_000).await;
+            let mut static_hex = String::new();   // v413: the payee's wallet is closed — its static invoice came beside the invoice
+            let (invoice, refused) = match answer {
+                Some(Ok(a)) => {
+                    let body: serde_json::Value = serde_json::from_str(&a.text).unwrap_or_else(|_| serde_json::json!({}));
+                    if a.ok { static_hex = body.get("static_invoice").and_then(|i| i.as_str()).unwrap_or("").to_string(); }
+                    if a.ok { (body.get("invoice").and_then(|i| i.as_str()).unwrap_or("").to_string(), None) }
+                    else if body.get("error").and_then(|e| e.as_str()) == Some("refused") { (String::new(), Some(body.get("words").and_then(|w| w.as_str()).unwrap_or("This code cannot be paid right now").to_string())) }
+                    else { (String::new(), None) }
+                }
+                _ => (String::new(), None),
+            };
+            let wallet = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?;
+            if let Some(words) = refused { wallet.node().offer_ask_inside_refused(&id, &words); return Ok(JsValue::from_str(&id)); }
+            // v413: the static invoice first (D23) — kept, the payment is held at the provider until the payee's wallet
+            // opens; not kept (not for this request, or run out): the invoice beside it is used as before
+            if !static_hex.is_empty() && wallet.node().offer_ask_inside_static(&id, &static_hex) { return Ok(JsValue::from_str(&id)); }
+            Ok(JsValue::from_str(if wallet.node().offer_ask_inside_answer(&id, &invoice) { &id } else { "" }))
+        })
+    }
+
+    /// v413 (BOLT 12 Step 3, the paying side): CANCEL A PAYMENT THAT IS HELD AT THIS WALLET'S PROVIDER. The provider
+    /// takes the payment hash off its list and, when the payment is there, sends it back to this wallet. Resolves with
+    /// the provider's answer (`{"ok":true,"state":"cancelled" | "not_held" | "let_go"}` — "let_go": it has already gone
+    /// on to the payee and cannot be called back). Rejects when the provider does not answer.
+    #[wasm_bindgen]
+    pub fn offer_hold_cancel(&self, payment_hash: String) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        timed_promise("offer_hold_cancel", async move {
+            match lijox_inside(&inner, "lijox.offer_hold_cancel", &serde_json::json!({ "payment_hash": payment_hash.trim().to_lowercase() }).to_string(), 15_000).await {
+                Some(Ok(t)) => Ok(JsValue::from_str(&t)),
+                Some(Err(e)) => Err(JsValue::from_str(&e.to_string())),
+                None => Err(JsValue::from_str(&lij_core::offers::refusal("hold_not_served"))),
+            }
+        })
+    }
+
+    /// v413: what this wallet's provider says of a payment it holds for this wallet (`{"state":"listed" | "held" |
+    /// "let_go" | "cancelled" | "ran_out" | "refused" | "unknown", "blocks_left":n, …}`), for the row's own page.
+    #[wasm_bindgen]
+    pub fn offer_hold_state(&self, payment_hash: String) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        timed_promise("offer_hold_state", async move {
+            match lijox_inside(&inner, "lijox.offer_hold_state", &serde_json::json!({ "payment_hash": payment_hash.trim().to_lowercase() }).to_string(), 10_000).await {
+                Some(Ok(t)) => Ok(JsValue::from_str(&t)),
+                Some(Err(e)) => Err(JsValue::from_str(&e.to_string())),
+                None => Err(JsValue::from_str(&lij_core::offers::refusal("hold_not_served"))),
+            }
+        })
+    }
+
+    /// Ask an offer for its invoice; the request's id. A refusal reads "offer:<code>"; nothing was sent.
+    #[wasm_bindgen]
+    pub fn offer_ask(&self, text: &str, amount_msat: f64, quantity: f64, note: &str) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        wallet.node().offer_ask(text, amount_msat.max(0.0) as u64, quantity.max(0.0) as u64, note).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Where a request stands (JSON): asked / invoice (with its facts) / refused (with the payee's words) / no_answer.
+    #[wasm_bindgen]
+    pub fn offer_state(&self, id_hex: &str) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        Ok(wallet.node().offer_state_json(id_hex))
+    }
+
+    /// Stage 0: the record of onion messages out and in, and whether the test switch was on at this start. With the
+    /// wallet busy the record alone is given (it is its own; it needs no lock).
+    #[wasm_bindgen]
+    pub fn bolt12_stage0_log_json(&self) -> String {
+        match self.inner.try_lock() {
+            Ok(w) => w.node().bolt12_stage0_log_json(),
+            Err(_) => lij_core::offers_stage0::log().json(),
+        }
+    }
+
+    /// Stage 0: each channel's facts for a hidden route through the provider.
+    #[wasm_bindgen]
+    pub fn bolt12_stage0_channels_json(&self) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() {
+            Ok(w) => w,
+            Err(_) => return Err(JsValue::from_str("WALLET_BUSY")),
+        };
+        Ok(wallet.node().bolt12_stage0_channels_json())
+    }
+
     #[wasm_bindgen]
     /// v275 (Black Start): the sealed, signed push — see node::black_start_bundle_json. Read-only.
     pub fn black_start_bundle_json(&self) -> Result<String, JsValue> {
@@ -8001,11 +8548,8 @@ pub async fn push_backup(worker_url: &str, auth_token: &str, blob_json: &str) ->
         .await.map(|_| ()).map_err(|e| JsValue::from_str(&e))
 }
 
-#[wasm_bindgen]
-pub async fn pull_backup(worker_url: &str, auth_token: &str, pubkey_hex: &str) -> Result<String, JsValue> {
-    let url = format!("{}/backup/{}", worker_url, pubkey_hex);
-    fetch::get(&url, Some(auth_token)).await.map_err(|e| JsValue::from_str(&e))
-}
+// v404: `pull_backup` is gone — it asked `GET <worker>/backup/<public key>`, the key in an address; the worker has had
+// no such route for many releases and the page never called it (the public key review, finding 1).
 
 #[wasm_bindgen]
 pub async fn register_lsp(worker_url: &str, registration_json: &str) -> Result<(), JsValue> {

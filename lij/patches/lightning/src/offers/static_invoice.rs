@@ -153,6 +153,31 @@ impl<'a> StaticInvoiceBuilder<'a> {
 		Ok(Self { offer_bytes: &offer.bytes, invoice, keys })
 	}
 
+	/// LiJ (BOLT 12 Step 3, way 2 — docs/design/bolt12/step3-r3.md, 2): a static invoice for an offer whose signing
+	/// key pair the caller holds itself. [`Self::for_offer_using_derived_keys`] recomputes the key pair from the
+	/// library's own key material and refuses an offer made with any other key; a LiJ wallet's multiple use invoice
+	/// is such an offer. ADDED beside it, with its checks; no existing line is changed.
+	pub fn lij_for_offer_with_keys(
+		offer: &'a Offer, payment_paths: Vec<BlindedPaymentPath>,
+		message_paths: Vec<BlindedMessagePath>, created_at: Duration, keys: Keypair,
+	) -> Result<Self, Bolt12SemanticError> {
+		if offer.chains().len() > 1 {
+			return Err(Bolt12SemanticError::UnexpectedChain);
+		}
+		if payment_paths.is_empty() || message_paths.is_empty() || offer.paths().is_empty() {
+			return Err(Bolt12SemanticError::MissingPaths);
+		}
+		let issuer_signing_pubkey =
+			offer.issuer_signing_pubkey().ok_or(Bolt12SemanticError::MissingIssuerSigningPubkey)?;
+		let signing_pubkey = keys.public_key();
+		if signing_pubkey != issuer_signing_pubkey {
+			return Err(Bolt12SemanticError::InvalidSigningPubkey);
+		}
+		let invoice =
+			InvoiceContents::new(offer, payment_paths, message_paths, created_at, signing_pubkey);
+		Ok(Self { offer_bytes: &offer.bytes, invoice, keys })
+	}
+
 	/// Builds an [`UnsignedStaticInvoice`] after checking for valid semantics, returning it along with
 	/// the [`Keypair`] needed to sign it.
 	pub fn build(self) -> Result<(UnsignedStaticInvoice, Keypair), Bolt12SemanticError> {
@@ -423,6 +448,14 @@ impl StaticInvoice {
 		let invreq_offer_tlv_stream =
 			Offer::tlv_stream_iter(invreq.bytes()).map(|tlv_record| tlv_record.record_bytes);
 		invoice_offer_tlv_stream.eq(invreq_offer_tlv_stream)
+	}
+
+	/// LiJ (BOLT 12 Step 3, the paying side — step3-r3.md, 3): the library's own test above, for a caller outside
+	/// the library: is this static invoice for the same offer as the payer's request — the offer's own records, byte
+	/// for byte? The wallet makes it before it keeps a static invoice for Review. ADDED; the test itself is the
+	/// library's, unchanged.
+	pub fn lij_is_from_same_offer(&self, invreq: &InvoiceRequest) -> bool {
+		self.is_from_same_offer(invreq)
 	}
 }
 

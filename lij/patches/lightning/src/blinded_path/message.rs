@@ -895,3 +895,91 @@ mod tests {
 		);
 	}
 }
+
+// ── LiJ (BOLT 12 Step 2a, S76 — docs/design/bolt12/step2a-r1.md): ADDED; no line above is changed. ──────────────
+//
+// A route for onion messages that ENDS AT ANOTHER NODE, every hop in the standard form of BOLT 4.
+//
+// `BlindedMessagePath::new` above makes a route that ends at the node that made it: it encrypts the LAST hop
+// with that node's own receive key mixed in (blinded_path/utils.rs `encrypt_payload`), a form only a node of this
+// library can read. A LiJ wallet's offer has to be asked at its PROVIDER, which is LND: LND decrypts every hop's
+// data in the standard form, the last hop's too, and drops a message it cannot decrypt (LND 0.21.8
+// onionmessage/hop.go, `DecryptBlindedHopData` in processOnionMessage). So the wallet makes that route here:
+// each hop before the last carries the next node's id (field 4), the last hop carries `path_id` (field 6), and
+// every hop is encrypted in the standard form.
+
+enum LijStandardHop {
+	Forward(PublicKey),
+	Last(Vec<u8>),
+}
+
+impl Writeable for LijStandardHop {
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		match self {
+			LijStandardHop::Forward(next_node_id) => {
+				encode_tlv_stream!(writer, { (4, next_node_id, required) });
+			},
+			LijStandardHop::Last(path_id) => {
+				encode_tlv_stream!(writer, { (6, crate::util::ser::WithoutLength(path_id), required) });
+			},
+		}
+		Ok(())
+	}
+}
+
+impl BlindedMessagePath {
+	/// LiJ: a route through `via` (in order; may be empty) that ends at `last_node_id`, which is NOT the caller.
+	/// `path_id` is what the last node finds in its own hop. `blinding_secret` is the route's one secret; its
+	/// public key is the route's first path key.
+	pub fn lij_ending_at<T: secp256k1::Signing + secp256k1::Verification>(
+		via: &[PublicKey], last_node_id: PublicKey, path_id: &[u8], blinding_secret: &SecretKey,
+		secp_ctx: &Secp256k1<T>,
+	) -> Self {
+		let mut nodes: Vec<PublicKey> = via.to_vec();
+		nodes.push(last_node_id);
+		let count = nodes.len();
+		let fields = (0..count).map(|i| {
+			if i + 1 < count {
+				LijStandardHop::Forward(nodes[i + 1])
+			} else {
+				LijStandardHop::Last(path_id.to_vec())
+			}
+		});
+		let blinded_hops = utils::construct_blinded_hops(
+			secp_ctx,
+			nodes.iter().map(|node_id| (*node_id, None)).zip(fields),
+			blinding_secret,
+		);
+		Self(BlindedPath {
+			introduction_node: IntroductionNode::NodeId(nodes[0]),
+			blinding_point: PublicKey::from_secret_key(secp_ctx, blinding_secret),
+			blinded_hops,
+		})
+	}
+
+	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 2): THE PATH KEY A MESSAGE ARRIVES WITH AT THE LAST NODE of a route made
+	/// by `lij_ending_at(via, last_node_id, .., blinding_secret, ..)`. It is what the last node's software is handed
+	/// with the message, and so what a wallet hands its provider's helper to know the wallet by. With no `via` it
+	/// is the route's first path key. Each node in `via` moves the key on by the rule of the onion message
+	/// format: the next secret is the secret times SHA-256(the path key, the secret shared with that node).
+	pub fn lij_path_key_at_last<T: secp256k1::Signing + secp256k1::Verification>(
+		via: &[PublicKey], blinding_secret: &SecretKey, secp_ctx: &Secp256k1<T>,
+	) -> Result<PublicKey, ()> {
+		use bitcoin::hashes::sha256::Hash as Sha256;
+		use bitcoin::hashes::{Hash, HashEngine};
+		use bitcoin::secp256k1::ecdh::SharedSecret;
+		use bitcoin::secp256k1::Scalar;
+
+		let mut secret = *blinding_secret;
+		for node_id in via {
+			let path_key = PublicKey::from_secret_key(secp_ctx, &secret);
+			let shared = SharedSecret::new(node_id, &secret);
+			let mut sha = Sha256::engine();
+			sha.input(&path_key.serialize()[..]);
+			sha.input(shared.as_ref());
+			let factor = Sha256::from_engine(sha).to_byte_array();
+			secret = secret.mul_tweak(&Scalar::from_be_bytes(factor).map_err(|_| ())?).map_err(|_| ())?;
+		}
+		Ok(PublicKey::from_secret_key(secp_ctx, &secret))
+	}
+}

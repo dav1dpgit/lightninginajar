@@ -913,8 +913,9 @@ impl OfferContents {
 
 	#[cfg(feature = "std")]
 	pub(super) fn is_expired(&self) -> bool {
-		SystemTime::UNIX_EPOCH
-			.elapsed()
+		// LiJ (engine v405): `SystemTime::UNIX_EPOCH.elapsed()` reads the std clock, which wasm32 does not have
+		// ("time not implemented on this platform" — it trapped the first time a wallet asked an offer for an invoice).
+		crate::util::time::lij_since_epoch()
 			.map(|duration_since_epoch| self.is_expired_no_std(duration_since_epoch))
 			.unwrap_or(false)
 	}

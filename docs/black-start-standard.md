@@ -28,6 +28,11 @@ words, broadcast it — and never against a living LSP.
   Used for AES-256-GCM only. Distinct from the cloud copy's key — HKDF-SHA256(ikm = root, salt = "lij-persist-v1",
   info = "ChannelMonitor"), the engine's persist key; m/525h only FILES and SIGNS the cloud copy (wording corrected
   2026-10-28, S65 — it had said "the m/525h family"): a kit holder can never open a cloud copy, and vice versa.
+  (2026-12-07, S76, engine v404: the cloud copy is now filed and signed by a backup key of its own —
+  HKDF-SHA256(ikm = root, salt = "LiJ-Backup-key-v1") — and no longer by m/525h. Nothing in this standard changes
+  by it.)
+- **Write word** for one holder (BS1.2, engine v404) = HKDF-SHA256(ikm = root, salt = "LiJ-Kit-write-v1",
+  info = that holder's 33-byte node public key, 32 bytes). A different word at every holder; see §3.
 - **Identity** = the NIP-06 key: BIP32 path m/44'/1237'/0'/0/0 on secp256k1. `pubkey` = the 33-byte
   compressed public key; `npub` = its x coordinate, 32 bytes hex (the Nostr public key). The npub
   names the user at every holder and every relay. Nothing about it is secret; the kit is ciphertext.
@@ -141,6 +146,23 @@ last two OTHER writers — including a validly signed kit refused as `STALE` whe
 again can never erase another device's last kit. The holder still reads nothing; it learns that more than one device
 writes for the npub.
 
+**The write word (BS1.2 — engine v404, adapter 0.148.0; DP 2026-12-07 "Go on repairs as recommended (1, 3, 4 and
+8)").** The weakness it answers: a holder kept the kit with the highest `seq` under a good signature, so whoever
+could sign with the identity's key — without the 12 words — could push a kit of rubbish with the highest number
+there is, and the true wallet could never write there again. A PUT may now carry `ww` — 64 hex, the wallet's write
+word for THIS holder (§1), outside the signed envelope. Rules for a holder:
+1. A record with no word kept: a PUT is handled as before. If it is taken as the newest and carries a well-formed
+   `ww`, the holder stores `wh` = SHA-256(the 32 bytes of `ww`) in the record. A PUT that is not taken as the newest
+   never sets a word.
+2. A record with `wh`: a PUT is taken only when its signature verifies AND SHA-256(`ww`) equals `wh`. Any other is
+   refused `403 WRITE_WORD`, whatever its `seq`, and the record is not changed (the `others` list too).
+3. `wh` is never given to a reader, and `ww` is never stored.
+A wallet restored from the 12 words makes the same word for each holder again. A holder older than 0.148.0 does
+not look at `ww`. Reading and opening a kit are not changed. What this does not cover: a holder that never held the
+wallet's kit takes the first word it is given, so a forger who is first there keeps the wallet out of that ONE
+holder (the wallet's own PUT is refused there, and the reader passes over a copy that does not open); a holder
+in front of another (a tunnel) sees the word pass; the relays of §5 cannot be given such a rule.
+
 ## 4. Which holders — the 20
 
 Let `D` = the LIJOX directory (`/lsps` from the registry worker), each entry with `pubkey` and
@@ -227,6 +249,9 @@ The words on that page (DP 2026-09-22 21:56, "erase after use and verified copy,
 - The commitment feerate is what it was; in a fee spike the close confirms late, not never.
 - The CSV delay is physics.
 - Relays may prune; holders may vanish; the words plus one surviving copy anywhere is enough.
+- (BS1.2) A kit signed without the 12 words can replace the true one at a public relay, and at a holder that
+  keeps no write word for the wallet. It cannot at a holder that keeps one. The reader passes over every copy that
+  does not open, so one true copy anywhere is still enough.
 
 ## 9. Not in BS1
 

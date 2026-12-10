@@ -7999,7 +7999,17 @@ where
 									},
 								};
 
+								// LiJ (BOLT 12 Step 3, WAY 2 — DP 2026-12-09 17:49; docs/design/bolt12/step3-r3.md, 2).
+								// THE ONE PLACE OF THE LIBRARY'S RECEIVING CODE THAT IS CHANGED. This block is entered
+								// only by a payment that came over a hidden route whose own data say "async" — a
+								// route of a static invoice this node made. The library's check recomputes the
+								// offer's signing key from its own key material; a LiJ wallet's multiple use invoice
+								// is signed by a key the wallet makes from its 12 words, so that check refuses it.
+								// When it does, the request is still taken if the offer it names carries one of this
+								// wallet's own signing keys (`lij_set_own_offer_keys`; none set: nothing changes).
+								// The amount check below is the library's, unchanged.
 								let verify_opt = invoice_request_opt.and_then(|invreq| {
+									let lij_invreq = invreq.clone();
 									invreq
 										.verify_using_recipient_data(
 											offer_nonce,
@@ -8007,6 +8017,7 @@ where
 											&self.secp_ctx,
 										)
 										.ok()
+										.or_else(|| self.flow.lij_verify_own_offer_request(lij_invreq))
 								});
 								let verified_invreq = match verify_opt {
 									Some(verified_invreq) => {
@@ -13522,6 +13533,93 @@ where
 			payment_context,
 			relative_expiry_seconds,
 		)
+	}
+
+	/// LiJ (engine v409, BOLT 12 Step 2a): the hidden payment routes to this node for a payment secret of the
+	/// caller's own hash, and their last block — see `OffersMessageFlow::lij_create_blinded_payment_paths`.
+	/// ADDED beside the test twin above; no existing line is changed.
+	pub fn lij_payment_paths_for_hash(
+		&self, amount_msats: Option<u64>, payment_secret: PaymentSecret,
+		payment_context: PaymentContext, relative_expiry_seconds: u32,
+	) -> Result<(Vec<crate::blinded_path::payment::BlindedPaymentPath>, u32), ()> {
+		let entropy = &*self.entropy_source;
+
+		self.flow.lij_create_blinded_payment_paths(
+			&self.router,
+			entropy,
+			self.list_usable_channels(),
+			amount_msats,
+			payment_secret,
+			payment_context,
+			relative_expiry_seconds,
+		)
+	}
+
+	/// LiJ (BOLT 12 Step 3, way 2 — docs/design/bolt12/step3-r3.md, 2): tells the library the signing public keys
+	/// of this wallet's own multiple use invoices. See the `AsyncBolt12Offer` arm of the receiving code. ADDED.
+	pub fn lij_set_own_offer_keys(&self, keys: Vec<PublicKey>) {
+		self.flow.lij_set_own_offer_keys(keys)
+	}
+
+	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 2): the hidden payment routes of a static invoice of this node — see
+	/// `OffersMessageFlow::lij_async_payment_paths`. ADDED beside `lij_payment_paths_for_hash`.
+	pub fn lij_async_payment_paths(
+		&self, offer_nonce: Nonce, relative_expiry_seconds: u32,
+	) -> Result<Vec<crate::blinded_path::payment::BlindedPaymentPath>, ()> {
+		let entropy = &*self.entropy_source;
+
+		self.flow.lij_async_payment_paths(
+			&self.router,
+			entropy,
+			self.list_usable_channels(),
+			offer_nonce,
+			relative_expiry_seconds,
+		)
+	}
+
+	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 3): the invoice request the library made for the ask `payment_id`, while
+	/// that ask still waits for its invoice. Read only. ADDED.
+	pub fn lij_invoice_request_of(&self, payment_id: PaymentId) -> Option<InvoiceRequest> {
+		self.pending_outbound_payments.lij_invoice_request_of(payment_id)
+	}
+
+	/// LiJ (BOLT 12 Step 3 — step3-r3.md, 3): the twin of [`Self::send_payment_with_route`] for a payment on a
+	/// STATIC invoice: over the route the caller built, with the secret the caller picked (the payment hash is its
+	/// SHA-256) and the payer's invoice request inside the payment. One try. ADDED; `send_payment_with_route` is
+	/// not changed.
+	#[rustfmt::skip]
+	pub fn lij_send_async_with_route(
+		&self, mut route: Route, keysend_preimage: PaymentPreimage, invoice_request: &InvoiceRequest,
+		payment_id: PaymentId,
+	) -> Result<PaymentHash, RetryableSendFailure> {
+		let payment_hash = PaymentHash(Sha256::hash(&keysend_preimage.0).to_byte_array());
+		let best_block_height = self.best_block.read().unwrap().height;
+		let _persistence_guard = PersistenceNotifierGuard::notify_on_drop(self);
+		let mut route_params = route.route_params.clone().unwrap_or_else(|| {
+			let (payee_node_id, cltv_delta) = route.paths.first()
+				.and_then(|path| path.hops.last().map(|hop| (hop.pubkey, hop.cltv_expiry_delta as u32)))
+				.unwrap_or_else(|| (PublicKey::from_slice(&[2; 33]).unwrap(), MIN_FINAL_CLTV_EXPIRY_DELTA as u32));
+			let dummy_payment_params = PaymentParameters::from_node_id(payee_node_id, cltv_delta);
+			RouteParameters::from_payment_params_and_value(dummy_payment_params, route.get_total_amount())
+		});
+		// Before it asks its router, the library lowers the longest route it allows by what this payment carries
+		// (the secret and the request) — `find_initial_route`, `set_max_path_length`. The fixed route has to state
+		// the same figure, so it is worked out here first, the same way. A payment too large for the onion is
+		// refused here, before anything is kept.
+		let recipient_onion = RecipientOnionFields::spontaneous_empty();
+		onion_utils::set_max_path_length(
+			&mut route_params, &recipient_onion, Some(keysend_preimage), Some(invoice_request), best_block_height
+		).map_err(|()| RetryableSendFailure::OnionPacketSizeExceeded)?;
+		route.route_params = Some(route_params.clone());
+		let router = FixedRouter::new(route);
+		let logger = WithContext::from(&self.logger, None, None, Some(payment_hash));
+		self.pending_outbound_payments
+			.lij_send_async_payment(payment_id, payment_hash, recipient_onion,
+				keysend_preimage, invoice_request, Retry::Attempts(0),
+				route_params, &&router, self.list_usable_channels(), || self.compute_inflight_htlcs(),
+				&self.entropy_source, &self.node_signer, best_block_height,
+				&self.pending_events, |args| self.send_payment_along_path(args), &logger)
+			.map(|()| payment_hash)
 	}
 
 	/// Gets a fake short channel id for use in receiving [phantom node payments]. These fake scids

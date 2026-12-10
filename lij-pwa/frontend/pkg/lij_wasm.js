@@ -328,6 +328,71 @@ export class LijWalletHandle {
         }
     }
     /**
+     * v404 (the public key review, finding 8): the write word this wallet's Black start kit carries to ONE holder —
+     * node::black_start_write_word. `holder_pubkey_hex`: that holder's node public key. Read-only; nothing is stored.
+     * @param {string} holder_pubkey_hex
+     * @returns {string}
+     */
+    black_start_write_word(holder_pubkey_hex) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(holder_pubkey_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_black_start_write_word(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Stage 0: each channel's facts for a hidden route through the provider.
+     * @returns {string}
+     */
+    bolt12_stage0_channels_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_bolt12_stage0_channels_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Stage 0: the record of onion messages out and in, and whether the test switch was on at this start. With the
+     * wallet busy the record alone is given (it is its own; it needs no lock).
+     * @returns {string}
+     */
+    bolt12_stage0_log_json() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.lijwallethandle_bolt12_stage0_log_json(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * v166 (#29-4b): RBF-replace one of OUR pending on-chain sends at a
      * higher fee. Same inputs, same destination; the delta comes out of the
      * change. The engine enforces BIP-125 economics and answers with
@@ -3036,6 +3101,290 @@ export class LijWalletHandle {
             const ptr0 = passStringToWasm0(req, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len0 = WASM_VECTOR_LEN;
             const ret = wasm.lijwallethandle_nwc_set_limits(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Ask an offer for its invoice; the request's id. A refusal reads "offer:<code>"; nothing was sent.
+     * @param {string} text
+     * @param {number} amount_msat
+     * @param {number} quantity
+     * @param {string} note
+     * @returns {string}
+     */
+    offer_ask(text, amount_msat, quantity, note) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(note, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_offer_ask(this.__wbg_ptr, ptr0, len0, amount_msat, quantity, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * D8 — ASK AN OFFER OF A WALLET AT THIS WALLET'S OWN PROVIDER, inside the Lightning connection. Resolves with the
+     * request's id when the provider answered there (an invoice, checked and kept for Review — or a refusal in the
+     * payee's words; `offer_state` says which), and with "" when this offer is not such a case or the provider gave no
+     * answer there: the page then asks by onion message (`offer_ask`). Rejects with "offer:<code>" as `offer_ask` does.
+     * @param {string} text
+     * @param {number} amount_msat
+     * @param {number} quantity
+     * @param {string} note
+     * @returns {Promise<any>}
+     */
+    offer_ask_inside(text, amount_msat, quantity, note) {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(note, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_offer_ask_inside(this.__wbg_ptr, ptr0, len0, amount_msat, quantity, ptr1, len1);
+        return ret;
+    }
+    /**
+     * What an offer says (JSON): payable or why not, description, issuer, amount, expiry, the first node(s).
+     * @param {string} text
+     * @returns {string}
+     */
+    offer_facts(text) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_offer_facts(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * v413 (BOLT 12 Step 3, the paying side): CANCEL A PAYMENT THAT IS HELD AT THIS WALLET'S PROVIDER. The provider
+     * takes the payment hash off its list and, when the payment is there, sends it back to this wallet. Resolves with
+     * the provider's answer (`{"ok":true,"state":"cancelled" | "not_held" | "let_go"}` — "let_go": it has already gone
+     * on to the payee and cannot be called back). Rejects when the provider does not answer.
+     * @param {string} payment_hash
+     * @returns {Promise<any>}
+     */
+    offer_hold_cancel(payment_hash) {
+        const ptr0 = passStringToWasm0(payment_hash, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_offer_hold_cancel(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
+     * v413: what this wallet's provider says of a payment it holds for this wallet (`{"state":"listed" | "held" |
+     * "let_go" | "cancelled" | "ran_out" | "refused" | "unknown", "blocks_left":n, …}`), for the row's own page.
+     * @param {string} payment_hash
+     * @returns {Promise<any>}
+     */
+    offer_hold_state(payment_hash) {
+        const ptr0 = passStringToWasm0(payment_hash, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_offer_hold_state(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
+     * v410 (F2): is this code one this wallet made? False while the wallet is busy.
+     * @param {string} text
+     * @returns {boolean}
+     */
+    offer_is_mine(text) {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_offer_is_mine(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
+     * BOLT 12 Step 1, 1b: BEFORE AN OFFER IS ASKED — is the provider connected to the offer's first node? Asks the
+     * provider for its peers that take onion messages (`lijox.onion_peers`, inside the Lightning connection) and,
+     * when the first node is not among them, asks it ONCE to connect to that node (`lijox.onion_connect`), then
+     * looks again. Resolves to JSON: `{"served":false}` when the provider in use has no such method (an adapter
+     * before 0.149.0 — the ask then goes ahead as in Stage 0), else lij-core's `offer_reach_json` answer with
+     * `"served":true`, `"connect_tried"` and, when a call failed, `"error"`. The wallet's lock is held only while
+     * the answers are read.
+     * @param {string} text
+     * @returns {Promise<any>}
+     */
+    offer_reach(text) {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_offer_reach(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
+     * v410 (step2a-r6.md): this wallet's code for an amount (msat; 0: the payer chooses) and a memo. Nothing is asked
+     * of anyone; the same inputs give the same code. Errors: `offer_recv: no_offer` (no first code yet), and the
+     * reasons the wallet cannot have a code at all.
+     * @param {number} amount_msat
+     * @param {string} memo
+     * @returns {string}
+     */
+    offer_recv_code(amount_msat, memo) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(memo, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_offer_recv_code(this.__wbg_ptr, amount_msat, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * What was issued for a payment taken on this wallet's offer — `{"amount_msat","note"}` — or "" (also when the
+     * wallet is busy this instant).
+     * @param {string} hash_hex
+     * @returns {string}
+     */
+    offer_recv_paid(hash_hex) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ptr0 = passStringToWasm0(hash_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_offer_recv_paid(this.__wbg_ptr, ptr0, len0);
+            deferred2_0 = ret[0];
+            deferred2_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * v411 (Step 2b, D12): THE WALLET USER'S SWITCH "A payment to my multiple use invoice may open a new channel" and
+     * their limit for the opening fee in sats (0 keeps the limit). Kept in the wallet; the next `offer_recv_sync`
+     * hands them to the provider's helper. Resolves to the state (as `offer_recv_state`).
+     * @param {boolean} on
+     * @param {number} fee_limit_sats
+     * @returns {string}
+     */
+    offer_recv_set_jit(on, fee_limit_sats) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_offer_recv_set_jit(this.__wbg_ptr, on, fee_limit_sats);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * THE AMOUNT CHECK of each payment that waits on this wallet's offer: the helper's record for its hash is asked
+     * (lijox.offer_issued) and the engine takes the payment or sends it back (offer_recv_take). Resolves with
+     * `[{"hash", "taken"|"ask_again"|"sent_back": true, …}]` — empty when nothing waits.
+     * @returns {Promise<any>}
+     */
+    offer_recv_settle() {
+        const ret = wasm.lijwallethandle_offer_recv_settle(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Where this wallet's own offer stands (JSON): can / why / offer / stock_is_current / waiting. Asks nobody.
+     * @returns {string}
+     */
+    offer_recv_state() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_offer_recv_state(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * KEEP THE PROVIDER'S HELPER SUPPLIED. In order: can this wallet have such a code (a usable channel, a provider
+     * that passes onion messages and serves the calls) — else nothing is asked; what the helper holds for this wallet;
+     * this wallet's offer (its own kept one; else the helper's when it is this wallet's — a restored wallet; else a
+     * new one, registered with a full stock); the stock made again when what it was made from changed, or topped up
+     * when fewer than 20 entries are free. Resolves with the state (as `offer_recv_state`) plus `synced` and, when
+     * something stood in the way, `error`.
+     * `make` false: when neither this wallet nor the helper holds an offer of this wallet's, NOTHING is made or handed
+     * over (the wallet's user has not asked for such a code yet); true: the offer is made then.
+     * @param {boolean} make
+     * @returns {Promise<any>}
+     */
+    offer_recv_sync(make) {
+        const ret = wasm.lijwallethandle_offer_recv_sync(this.__wbg_ptr, make);
+        return ret;
+    }
+    /**
+     * Is a payment waiting for its amount check? One atomic read — the page's tick asks this and nothing else while
+     * nothing waits.
+     * @returns {boolean}
+     */
+    offer_recv_waits() {
+        const ret = wasm.lijwallethandle_offer_recv_waits(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Where a request stands (JSON): asked / invoice (with its facts) / refused (with the payee's words) / no_answer.
+     * @param {string} id_hex
+     * @returns {string}
+     */
+    offer_state(id_hex) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_offer_state(this.__wbg_ptr, ptr0, len0);
             var ptr2 = ret[0];
             var len2 = ret[1];
             if (ret[3]) {
@@ -6166,23 +6515,6 @@ export function pubkey_from_mnemonic(mnemonic, network) {
 /**
  * @param {string} worker_url
  * @param {string} auth_token
- * @param {string} pubkey_hex
- * @returns {Promise<string>}
- */
-export function pull_backup(worker_url, auth_token, pubkey_hex) {
-    const ptr0 = passStringToWasm0(worker_url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(auth_token, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ptr2 = passStringToWasm0(pubkey_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len2 = WASM_VECTOR_LEN;
-    const ret = wasm.pull_backup(ptr0, len0, ptr1, len1, ptr2, len2);
-    return ret;
-}
-
-/**
- * @param {string} worker_url
- * @param {string} auth_token
  * @param {string} blob_json
  * @returns {Promise<void>}
  */
@@ -6921,27 +7253,27 @@ function __wbg_get_imports() {
             console.warn(arg0, arg1, arg2, arg3);
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2740, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2891, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("CloseEvent")], shim_idx: 9, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("CloseEvent")], shim_idx: 16, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("ErrorEvent")], shim_idx: 9, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("ErrorEvent")], shim_idx: 16, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_323);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 9, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_307);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 16, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2440, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2537, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f);
             return ret;
         },
@@ -6984,12 +7316,12 @@ function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4(arg0, arg
     wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_306(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_323(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_323(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_307(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_307(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed(arg0, arg1, arg2) {

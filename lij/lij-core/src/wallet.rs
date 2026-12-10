@@ -53,6 +53,13 @@ impl LijWallet {
             auth_token: config.backup_auth_token.clone(),
         });
 
+        // v404: a wallet made from now on is born on its backup key — its m/525h public key never names a cloud copy
+        // and is never sent (crate::storage::backup_settle_identity; public-keys-repair-r3 §3).
+        match crate::storage::backup_moved_set(storage.as_ref()) {
+            Ok(()) => root_key.set_backup_moved(),
+            Err(e) => log::warn!("[v404] backup key: the mark could not be written at the wallet's making ({e})"),
+        }
+
         // Initialize LDK node — KeysManager generates the canonical Lightning identity here
         let node = LijNode::new(root_key, config.clone(), storage).await?;
 
@@ -96,23 +103,17 @@ impl LijWallet {
             auth_token: config.backup_auth_token.clone(),
         });
 
-        // We pull the backup BEFORE constructing the LDK node, using a pubkey
-        // derived from pure BIP32 (m/525h via RootKey::portable_pubkey_hex).
+        // We pull the backup BEFORE constructing the LDK node, with a key the 12 words alone make.
         //
-        // Rationale: backup recovery must work using only the user's 12-word
-        // seed and a known derivation path, in any standard Bitcoin wallet.
-        // If we keyed the backup by the authoritative LDK node pubkey
-        // (KeysManager + HKDF), recovery would require LDK-aware tooling —
-        // defeating the purpose of having a portable backup at all.
+        // v404 (the public key review, finding 1): that key is the BACKUP KEY (RootKey::backup_key — HKDF over the
+        // master secret), and the copy's name is sha256 of its public half. To v403 it was the key at m/525h, chosen
+        // so that the copy could be found "using only the user's 12-word seed and a known derivation path" without
+        // the Lightning library. The backup key keeps that: the 12 words alone make it. What it ends is the sending
+        // of the m/525h public key, whose private half is the Lightning library's seed. (No other wallet reads a LiJ
+        // copy: it opens only with RootKey::encryption_key.)
         //
-        // The two pubkeys are intentionally distinct concepts:
-        //   - portable_pubkey: indexes the backup blob. BIP32-derivable from seed.
-        //   - authoritative pubkey: the node's identity on the Lightning network.
-        //     Required for peering, channel signing, invoicing.
-        //
-        // Both come from the same seed, but via different derivation logic.
-        let portable_pubkey = root_key.portable_pubkey_hex()?;
-        log::debug!("Restoring wallet, portable backup pubkey: {portable_pubkey}");
+        // A wallet that carries the mark of the move (it is in storage) signs with the backup key from the start.
+        if crate::storage::backup_moved_mark(storage.as_ref()) { root_key.set_backup_moved(); }
 
         // Scenario A (cloud full-state restore): if there's no local channel
         // state (new device / wiped), pull the encrypted backup, decrypt it, and
@@ -130,7 +131,7 @@ impl LijWallet {
         if local_has_state {
             log::info!("restore: local channel state present — using it");
         } else {
-            match backup_client.pull(&portable_pubkey, &root_key).await {
+            match Self::pull_for_words(&backup_client, &root_key).await {
                 Ok(Some(blob)) => {
                     let ver = blob.version;
                     match Self::inject_state_blob(storage.as_ref(), &root_key, &blob) {
@@ -175,10 +176,8 @@ impl LijWallet {
         let pubkey = node.node_pubkey()?;
         // Honest count: whatever channels actually came back (local or injected).
         let channels_recovered = node.get_channels().map(|c| c.len() as u32).unwrap_or(0);
-        log::debug!(
-            "portable backup pubkey: {portable_pubkey}, node identity: {pubkey}, \
-             channels after restore: {channels_recovered}"
-        );
+        // v404: the line no longer prints the m/525h public key (the log can leave the phone in a report)
+        log::debug!("node identity: {pubkey}, channels after restore: {channels_recovered}");
 
         let sinks = Self::build_backup_sinks(&config);
         let mut wallet = Self { node, backup_client, sinks };
@@ -583,11 +582,32 @@ impl LijWallet {
             worker_url: config.worker_url.clone(),
             auth_token: config.backup_auth_token.clone(),
         });
-        let portable_pubkey = root_key.portable_pubkey_hex()?;
-        match backup_client.pull(&portable_pubkey, &root_key).await? {
+        match Self::pull_for_words(&backup_client, &root_key).await? {
             Some(blob) => Ok(Some((Self::count_state_blob(&root_key, &blob)?, blob.version, blob.saved_at_ms))),
             None => Ok(None),
         }
+    }
+
+    /// v404 (public-keys-repair-r3 §3, "a restore from the 12 words"): THE COPY FOR THESE WORDS, with no wallet running
+    /// and no mark to go by. Asked under the BACKUP KEY first. Where that holds nothing, the store is asked — by a
+    /// hash — whether a copy is held under the old name; only on yes is it read with the old (m/525h) key. A door
+    /// that does not know the question (before 0.26.0) holds copies under old names only: it is read with the old key
+    /// as engine v403 read it. The wallet moves the copy at its first start (backup_settle_identity).
+    async fn pull_for_words(backup_client: &KvBackupClient, root_key: &RootKey) -> LijResult<Option<StateBlob>> {
+        use crate::storage::BackupSigner;
+        let newk = crate::key::NewBackupKey(root_key);
+        if let Some(blob) = backup_client.pull(&newk.portable_pubkey_hex()?, &newk).await? {
+            return Ok(Some(blob));
+        }
+        // a "no" is final only from a registry that takes moves (its copies are all named by the hash); any other
+        // registry is read with the old key as engine v403 read it
+        let old_has = match backup_client.exists(&root_key.backup_name_old()?).await? {
+            Some(e) => e.found || !e.ready,
+            None => true,
+        };
+        if !old_has { return Ok(None); }
+        let oldk = crate::key::OldBackupKey(root_key);
+        backup_client.pull(&oldk.portable_pubkey_hex()?, &oldk).await
     }
 
     /// v309 (S56, DP 2026-10-06 "Go" — a restore downloads its copy BEFORE the wallet starts): the cloud copy for these
@@ -609,8 +629,7 @@ impl LijWallet {
             worker_url: config.worker_url.clone(),
             auth_token: config.backup_auth_token.clone(),
         });
-        let portable_pubkey = root_key.portable_pubkey_hex()?;
-        let blob = match backup_client.pull(&portable_pubkey, &root_key).await {
+        let blob = match Self::pull_for_words(&backup_client, &root_key).await {
             Ok(Some(b)) => b,
             Ok(None) => return Err(LijError::Backup("NO_COPY".into())),
             Err(e) => return Err(LijError::Backup(format!("FETCH: {e}"))),
@@ -626,7 +645,7 @@ impl LijWallet {
         backup_client: &KvBackupClient,
         signer: &crate::key::RootKey,
     ) -> LijResult<Option<(u32, u64, u64)>> {
-        let portable_pubkey = signer.portable_pubkey_hex()?;
+        let portable_pubkey = signer.backup_pubkey_hex_in_use()?;   // v404: the key in use — the backup key once moved
         match backup_client.pull(&portable_pubkey, signer).await? {
             Some(blob) => Ok(Some((Self::count_state_blob(signer, &blob)?, blob.version, blob.saved_at_ms))),
             None => Ok(None),
@@ -640,7 +659,7 @@ impl LijWallet {
         backup_client: &KvBackupClient,
         signer: &crate::key::RootKey,
     ) -> LijResult<Option<crate::storage::BackupMeta>> {
-        let portable_pubkey = signer.portable_pubkey_hex()?;
+        let portable_pubkey = signer.backup_pubkey_hex_in_use()?;   // v404: the key in use — the backup key once moved
         backup_client.meta(&portable_pubkey, signer).await
     }
 
