@@ -1,0 +1,9 @@
+# The engine's vendored sources and its wasm multiply path (lij/.cargo/config.toml) — the same build inputs.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "../lij/vendor"
+
+[env]
+CFLAGS_wasm32_unknown_unknown = "-DUSE_FORCE_WIDEMUL_INT64"

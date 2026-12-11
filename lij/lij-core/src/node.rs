@@ -3361,7 +3361,7 @@ impl LijNode {
                         }
                     }
                 }
-                lightning::events::Event::PaymentClaimed { payment_hash, amount_msat, htlcs, .. } => {
+                lightning::events::Event::PaymentClaimed { payment_hash, amount_msat, htlcs, purpose, .. } => {
                     log::info!(
                         "PaymentClaimed: hash={:?} amount_msat={} — funds settled into balance",
                         payment_hash, amount_msat
@@ -3377,6 +3377,12 @@ impl LijNode {
                         .unwrap()
                         .insert(hex::encode(payment_hash.0), ClaimedRecord { msat: amount_msat, skim_msat, parts });
                     self.subs_seller_claimed(&hex::encode(payment_hash.0), amount_msat);   // S71: a subscriber's payment the phone decided to take is now the seller's
+                    // v414 (DP 2026-12-10 16:19): the payer's note of a payment that came on this wallet's STATIC invoice —
+                    // read here, where the payment HAS BEEN TAKEN and nothing about it is decided any more. The arm
+                    // that takes a payment or sends it back (PaymentClaimable, above) is not changed.
+                    if let lightning::events::PaymentPurpose::Bolt12OfferPayment { ref payment_context, .. } = purpose {
+                        self.offer_recv_keep_payer_note(&hex::encode(payment_hash.0), amount_msat, payment_context.invoice_request.payer_note_truncated.as_ref().map(|n| n.0.as_str()));
+                    }
                 }
                 lightning::events::Event::PaymentPathSuccessful { payment_hash, path, .. } => {
                     // v274: which of our channels this part left by, and how much crossed it (the
@@ -9743,6 +9749,22 @@ impl LijNode {
         crate::offers_stage0::log().line(format!("Step 2a: the provider refused request {}… inside the connection: \"{}\"", &hex::encode(id)[..12], crate::offers::plain_words(words)));
     }
 
+    /// v414, the event pass: a payment on this wallet's static invoice HAS BEEN TAKEN; its payer's note, when it
+    /// carries one, is kept for the row in RECENT (offers_recv.rs `note_async` has the rule). Nothing here can
+    /// stop the pass: a record that cannot be read or written is logged, and the row has no note.
+    pub(crate) fn offer_recv_keep_payer_note(&self, hash_hex: &str, amount_msat: u64, note: Option<&str>) {
+        if note.is_none() { return; }
+        let st = self.offer_recv_storage();
+        match crate::offers_recv::load(&st) {
+            Ok(mut s) => {
+                if s.note_async(hash_hex, amount_msat, note, current_time_secs()) {
+                    if let Err(e) = crate::offers_recv::save(&st, &s) { log::error!("[offer-recv] a payer's note could not be written: {e}"); }
+                }
+            }
+            Err(e) => log::error!("[offer-recv] the records could not be read for a payer's note: {e}"),
+        }
+    }
+
     /// The event pass: a payment arrived on entry `index` of this wallet's own stock. It waits for its amount check.
     fn offer_recv_note_waiting(&self, hash_hex: &str, amount_msat: u64, index: u64) {
         let st = self.offer_recv_storage();
@@ -12258,6 +12280,27 @@ mod tests {
     }
 
     // ── v411, BOLT 12 Step 2b: the provider's own plain payment on one of this wallet's entries ──────────────────
+    /// v414: the payer's note of a payment on this wallet's static invoice, through the node's own storage: kept for
+    /// the row (what the page reads by the payment's hash), an entry's tag is not kept, and a record is not replaced.
+    #[tokio::test]
+    async fn v414_a_payers_note_is_kept_for_the_row_after_the_payment_was_taken() {
+        let (root_key, _) = RootKey::generate(Network::Regtest).unwrap();
+        let storage: Arc<dyn LijStorage> = Arc::new(MemoryStorage::new());
+        let node = LijNode::new(root_key, test_config(), storage.clone()).await.unwrap();
+        let h = "ab".repeat(32);
+        assert_eq!(node.offer_recv_paid_json(&h), "", "nothing is known of the payment");
+        node.offer_recv_keep_payer_note(&h, 21_000, None);
+        node.offer_recv_keep_payer_note(&h, 21_000, Some(&crate::offers_recv::entry_tag(4)));
+        assert_eq!(node.offer_recv_paid_json(&h), "", "no note, or an entry's tag: nothing is written");
+        node.offer_recv_keep_payer_note(&h, 21_000, Some("thank you for the eggs"));
+        let paid: serde_json::Value = serde_json::from_str(&node.offer_recv_paid_json(&h)).unwrap();
+        assert_eq!((paid["amount_msat"].as_u64(), paid["note"].as_str(), paid["jit_fee_msat"].as_u64()), (Some(21_000), Some("thank you for the eggs"), Some(0)));
+        node.offer_recv_keep_payer_note(&h, 1, Some("another text"));
+        let again: serde_json::Value = serde_json::from_str(&node.offer_recv_paid_json(&h)).unwrap();
+        assert_eq!(again, paid, "the record stands");
+        assert!(crate::offers_recv::load(&node.offer_recv_storage()).unwrap().waiting.is_empty(), "nothing is made to wait by it");
+    }
+
     /// What the engine does around the claim, with a real node and no network: the hash of a plain payment is found
     /// among the wallet's last 512 entry numbers; the payment waits; the amount check takes the opening fee into
     /// account within the wallet user's limit; a payment noted without its entry's number reads the number from the

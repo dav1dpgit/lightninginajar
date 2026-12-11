@@ -181,6 +181,20 @@ impl RecvStore {
     /// v411: the first and one past the last of the entry numbers a plain payment's hash is looked for among — the
     /// wallet's last `SEARCH_LAST`. Empty for a wallet that has no number yet.
     pub fn search_range(&self) -> (u64, u64) { (self.next_index.saturating_sub(SEARCH_LAST), self.next_index) }
+    /// v414 (DP 2026-12-10 16:19 "Yes on both"): THE PAYER'S NOTE OF A PAYMENT THAT CAME ON THIS WALLET'S STATIC INVOICE.
+    /// Such a payment has no record from the provider's helper (the helper issued nothing for it): its payer's own
+    /// request rode inside the payment, and the note is in that request. Called AFTER the payment has been taken; it
+    /// decides nothing about the payment. A record is written only when all hold: the note is not one of this
+    /// wallet's own entry tags (`entry_index`), it is not blank, and NO record exists for the hash (a record written
+    /// by `taken` is never written over). The note is kept as the helper's is: its first 280 letters. true: written.
+    pub fn note_async(&mut self, hash_hex: &str, amount_msat: u64, note: Option<&str>, now_secs: u64) -> bool {
+        let Some(text) = note else { return false };
+        if entry_index(Some(text)).is_some() { return false; }
+        let kept: String = text.chars().take(280).collect();
+        if kept.trim().is_empty() || self.paid.contains_key(hash_hex) { return false; }
+        self.taken(hash_hex, Issued { amount_msat, note: Some(kept), at: now_secs, jit_fee_msat: 0, index: None });
+        true
+    }
     /// The payment was taken: it waits no more; what was issued for it is kept for RECENT (the oldest go first).
     pub fn taken(&mut self, hash_hex: &str, issued: Issued) {
         self.waiting.remove(hash_hex);
@@ -545,6 +559,32 @@ mod tests {
         assert_eq!(issued_for(&one, &h), Some(Issued { amount_msat: 50_000_000, note: None, at: 30, jit_fee_msat: 1_000_000, index: Some(1_796_800_007) }));
         let bad = serde_json::json!({ "issued": [{ "hash": h, "amount_msat": 5, "jit_fee_msat": "x", "index": -1 }] }).to_string();
         assert_eq!(issued_for(&bad, &h), Some(Issued { amount_msat: 5, ..Default::default() }), "figures that are no whole numbers read as none");
+    }
+
+    #[test]
+    fn v414_the_payers_note_of_a_payment_on_a_static_invoice_is_kept_once_and_never_over_a_record() {
+        let mut s = RecvStore::default();
+        // no note, a blank one, one of this wallet's own entry tags: nothing is written
+        assert!(!s.note_async("aa", 21_000, None, 100));
+        assert!(!s.note_async("aa", 21_000, Some("   "), 100));
+        assert!(!s.note_async("aa", 21_000, Some(&entry_tag(7)), 100), "an entry's tag is no note");
+        assert!(s.paid.is_empty());
+        // a note: written, with the amount that arrived, no opening fee, no entry
+        assert!(s.note_async("aa", 21_000, Some("two flat whites"), 100));
+        assert_eq!(s.paid["aa"], Issued { amount_msat: 21_000, note: Some("two flat whites".into()), at: 100, jit_fee_msat: 0, index: None });
+        // a second call for the same payment, with another text: the record stands
+        assert!(!s.note_async("aa", 99, Some("something else"), 101));
+        assert_eq!(s.paid["aa"].note.as_deref(), Some("two flat whites"));
+        // a record the helper's invoice gave (written by `taken`) is never written over
+        s.taken("bb", Issued { amount_msat: 5_000, note: Some("from the helper".into()), at: 50, jit_fee_msat: 1_000, index: Some(3) });
+        assert!(!s.note_async("bb", 5_000, Some("from the payment"), 102));
+        assert_eq!((s.paid["bb"].note.as_deref(), s.paid["bb"].jit_fee_msat, s.paid["bb"].index), (Some("from the helper"), 1_000, Some(3)));
+        // a long note: its first 280 letters, whole letters
+        let long = "é".repeat(900);
+        assert!(s.note_async("cc", 1, Some(&long), 103));
+        assert_eq!(s.paid["cc"].note.as_ref().unwrap().chars().count(), 280);
+        // a waiting payment of another hash is not touched
+        assert!(s.note_waiting("dd", 5_000, 3, 100) && s.note_async("ee", 1, Some("n"), 104) && s.waiting.contains_key("dd"));
     }
 
     #[test]

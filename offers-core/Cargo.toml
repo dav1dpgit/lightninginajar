@@ -1,0 +1,35 @@
+[package]
+name = "lijox-offers-core"
+version = "0.4.0"
+edition = "2021"
+description = "The core of the LIJOX offers helper: an invoice request in, a signed BOLT 12 invoice out; routes and packets for onion messages. Built to one wasm file for Node from the wallet's own library copy."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The feature is the one the engine builds the library copy with (lij-core's `escape_kit`); the copy does not
+# compile without it. Nothing of it is used here: this crate holds no channel and no node key.
+lightning = { version = "0.2.7", features = ["unsafe_revoked_tx_signing"] }
+bitcoin = { version = "0.32" }
+hex = "0.4"
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+getrandom = { version = "0.2", features = ["js"] }
+
+# The wallet's own library copy (lij/patches/lightning): the same source the wallet's engine is built from.
+[patch.crates-io]
+lightning = { path = "../lij/patches/lightning" }
+
+# The engine's release profile (lij/Cargo.toml).
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz"]

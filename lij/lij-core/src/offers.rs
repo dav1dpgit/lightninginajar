@@ -239,6 +239,10 @@ pub const OFFER_EXCESS_BLOCKS: u32 = 42;
 /// 2026-12-09 22:03 "Agree on at most 3 days"). They go into the route in the two places the other added blocks go
 /// (`hide_ends`): the last open hop's delta, which is the payment's own time limit, and what the payee is told.
 pub const HOLD_BLOCKS: u32 = 432;
+/// v414: the most of a static invoice's routes for "a payment is waiting" that the wallet hands its provider with one
+/// ask (`lijox.offer_hold` takes 1 to 6 — the LIJOX async payments standard r1, section 2). An invoice that names
+/// more is not refused for it: the first six are handed over.
+pub const WAITING_ROUTES_MOST: usize = 6;
 
 fn first_node_of(hidden: &BlindedPaymentPath) -> Result<PublicKey, &'static str> {
     match hidden.introduction_node() {
@@ -602,7 +606,7 @@ impl Asks {
                 supports_mpp: false,
                 first_node,
                 hidden,
-                held: Some(HeldPay { secret: *secret, request: (**request).clone(), hold_blocks: HOLD_BLOCKS, waiting_routes: invoice.message_paths().iter().map(|p| p.encode()).collect() }),
+                held: Some(HeldPay { secret: *secret, request: (**request).clone(), hold_blocks: HOLD_BLOCKS, waiting_routes: invoice.message_paths().iter().take(WAITING_ROUTES_MOST).map(|p| p.encode()).collect() }),
             });
         }
         let (invoice, chosen, paid) = match &a.state {
@@ -1204,6 +1208,36 @@ pub(crate) mod tests {
         let waiting = lightning::blinded_path::message::BlindedMessagePath::lij_ending_at(&[], pk(1), &[9u8; 16], &SecretKey::from_slice(&[0x44; 32]).unwrap(), &secp);
         lightning::offers::static_invoice::StaticInvoiceBuilder::lij_for_offer_with_keys(offer, routes, vec![waiting], std::time::Duration::from_secs(created_at), keys).unwrap()
             .relative_expiry(good_for).build_and_sign(&secp).unwrap()
+    }
+
+    /// as `a_static`, with `n` routes for "a payment is waiting" (each its own)
+    fn a_static_with_waiting(offer: &Offer, keys: bitcoin::secp256k1::Keypair, routes: Vec<BlindedPaymentPath>, n: u8) -> StaticInvoice {
+        let secp = Secp256k1::new();
+        let waiting: Vec<_> = (0..n).map(|i| lightning::blinded_path::message::BlindedMessagePath::lij_ending_at(&[], pk(1), &[9u8; 16], &SecretKey::from_slice(&[0x70 + i; 32]).unwrap(), &secp)).collect();
+        lightning::offers::static_invoice::StaticInvoiceBuilder::lij_for_offer_with_keys(offer, routes, waiting, std::time::Duration::from_secs(NOW - 3600), keys).unwrap()
+            .relative_expiry(30 * 86400).build_and_sign(&secp).unwrap()
+    }
+
+    #[test]
+    fn v414_a_static_invoice_with_more_than_six_waiting_routes_hands_over_its_first_six() {
+        use lightning::util::ser::Writeable as _;
+        assert_eq!(WAITING_ROUTES_MOST, 6, "what lijox.offer_hold takes with one ask");
+        let routes = vec![hidden(1, 1_000, 2_500, 118, 1, u64::MAX, 2)];
+        for (n, want) in [(1u8, 1usize), (2, 2), (6, 6), (7, 6), (9, 6)] {
+            let asks = Asks::new();
+            let (offer, keys) = a_code(0x61);
+            let invoice = a_static_with_waiting(&offer, keys, routes.clone(), n);
+            assert_eq!(invoice.message_paths().len(), n as usize);
+            let id = [n; 32];
+            asks.asked(id, &facts(), 21_000, None, None, NOW * 1000);
+            assert!(asks.set_request(&id, a_request(&offer, 21_000, 9), true));
+            assert!(asks.static_arrived(&id, invoice.clone()));
+            assert!(asks.static_back(&id, [3; 32], Some(&pk(1)), NOW), "an invoice with {n} routes is kept");
+            let held = asks.pay_view(&id, NOW + 60).unwrap().held.unwrap();
+            assert_eq!(held.waiting_routes.len(), want, "{n} routes named: {want} handed over");
+            let first: Vec<Vec<u8>> = invoice.message_paths().iter().take(want).map(|p| p.encode()).collect();
+            assert_eq!(held.waiting_routes, first, "they are the invoice's first ones, in its order, each whole");
+        }
     }
 
     #[test]
