@@ -225,6 +225,13 @@ export class LijWalletHandle {
      * Returns JSON {ok, can, reason, child_fee_sats, parent_rate_vb, target_vb, txid}.
      */
     coop_cpfp(channel_id_hex: string, send: boolean): Promise<any>;
+    /**
+     * v415 (S77, DP's item 3): "Faster" at a mutual close. The plan (`send == false`) or the speed-up itself, ONLY
+     * WHEN IT IS DUE — the chain is asked first whether the close has confirmed; nothing is due while no block has
+     * passed since the close and its own fee rate is at or above the fast rate (lij_core::node::coop_fast_due).
+     * The answer has coop_cpfp's shape; `can` is false with the reason while nothing is due.
+     */
+    coop_cpfp_when_due(channel_id_hex: string, send: boolean): Promise<any>;
     static create(config_json: string): Promise<any>;
     create_invoice(amount_sats: bigint | null | undefined, memo: string, expiry_seconds: bigint, lsp_endpoint?: string | null, lsp_route_macaroon?: string | null): Promise<any>;
     /**
@@ -1994,6 +2001,7 @@ export interface InitOutput {
     readonly lijwallethandle_connect_to_peer: (a: number, b: number, c: number, d: number, e: number) => any;
     readonly lijwallethandle_continue_payment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: any, j: number, k: bigint, l: number, m: bigint) => any;
     readonly lijwallethandle_coop_cpfp: (a: number, b: number, c: number, d: number) => any;
+    readonly lijwallethandle_coop_cpfp_when_due: (a: number, b: number, c: number, d: number) => any;
     readonly lijwallethandle_create: (a: number, b: number) => any;
     readonly lijwallethandle_create_invoice: (a: number, b: number, c: bigint, d: number, e: number, f: bigint, g: number, h: number, i: number, j: number) => any;
     readonly lijwallethandle_create_invoice_with_jit: (a: number, b: bigint, c: number, d: number, e: bigint, f: number, g: number, h: number, i: number) => any;
@@ -2272,8 +2280,8 @@ export interface InitOutput {
     readonly wasm_bindgen__convert__closures_____invoke__h4e6bce1ec0492195: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_323: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_325: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

@@ -13104,6 +13104,53 @@ pub const COOP_CPFP_AFTER_BLOCKS: u32 = 3;
 /// available. Set from the page via `set_coop_cpfp_auto`.
 pub static COOP_CPFP_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// v415 (S77, DP 2026-12-11, his item 3: "if speed up is selected and the app sees that the close will 90%+ likely be
+/// in the next block since the mutual close, no speed up transaction is sent. If that block occurs and the transaction
+/// is not in it, or the rate at any time changes before the first block after the mutual close changes to where it's
+/// less than 90% probable, then the speed up transaction is sent."): IS THE SPEED-UP OF A MUTUAL CLOSE DUE NOW?
+/// The wallet has a fee rate for a fast confirmation, not a likelihood. What stands for "very likely in the next
+/// block": no block has passed since the close was seen AND the closing transaction's own fee rate (sats per 1000
+/// weight units, rounded down) is at or above the fast rate. Anything else is due: a block has passed, the rate has
+/// risen above the close's own, or the close's size cannot be read.
+pub fn coop_fast_due(age_blocks: u32, parent_fee_sats: u64, parent_weight_wu: u64, target_kw: u32) -> bool {
+    if age_blocks >= 1 || parent_weight_wu == 0 {
+        return true;
+    }
+    parent_fee_sats.saturating_mul(1000) / parent_weight_wu < target_kw as u64
+}
+
+#[cfg(test)]
+mod coop_fast_due_tests {
+    use super::coop_fast_due;
+    #[test]
+    fn no_block_passed_and_the_close_pays_the_fast_rate_is_not_due() {
+        // a closing transaction of 672 weight units (168 vB) paying 336 sats is 500 sats per 1000 weight (2 sat/vB)
+        assert!(!coop_fast_due(0, 336, 672, 500));   // exactly at the fast rate
+        assert!(!coop_fast_due(0, 336, 672, 253));   // above it (the fast rate at the floor)
+    }
+    #[test]
+    fn the_fast_rate_above_the_closes_own_is_due() {
+        assert!(coop_fast_due(0, 336, 672, 501));    // one sat per 1000 weight above
+        assert!(coop_fast_due(0, 130, 672, 253));    // a close below the relay floor (193 per 1000 weight), an empty mempool
+        assert!(coop_fast_due(0, 0, 672, 253));      // a close that pays nothing
+    }
+    #[test]
+    fn a_block_that_passed_without_the_close_is_due_whatever_the_rate() {
+        assert!(coop_fast_due(1, 336, 672, 253));
+        assert!(coop_fast_due(7, 100_000, 672, 253));
+    }
+    #[test]
+    fn a_close_whose_size_cannot_be_read_is_due() {
+        assert!(coop_fast_due(0, 336, 0, 253));
+    }
+    #[test]
+    fn the_rate_is_rounded_down_and_large_figures_do_not_overflow() {
+        assert!(coop_fast_due(0, 335, 672, 499));    // 335 * 1000 / 672 = 498.5 → 498, below 499
+        assert!(!coop_fast_due(0, 335, 672, 498));
+        assert!(!coop_fast_due(0, u64::MAX, 672, u32::MAX));   // saturates, no panic
+    }
+}
+
 /// S45: everything the CPFP needs, handed out so the work runs OUTSIDE the
 /// wallet lock (network I/O).
 pub struct CoopCpfpHandles {
@@ -13126,6 +13173,21 @@ pub async fn coop_cpfp(
     channel_id_hex: &str,
     send: bool,
     force: bool,
+) -> LijResult<String> {
+    coop_cpfp_mode(storage, h, channel_id_hex, send, force, false).await
+}
+
+/// v415 (S77): `coop_cpfp` with one more choice. `when_due == true` is "Faster" at a mutual close (the wallet user's
+/// own choice, made before the close began): the chain is asked first whether the close has confirmed — then nothing
+/// is planned or sent — and the speed-up is planned or sent only when `coop_fast_due` says it is due. When the chain
+/// cannot be asked, nothing is sent this time. `when_due == false` is `coop_cpfp` as it was, line for line.
+pub async fn coop_cpfp_mode(
+    storage: Arc<dyn LijStorage>,
+    h: CoopCpfpHandles,
+    channel_id_hex: &str,
+    send: bool,
+    force: bool,
+    when_due: bool,
 ) -> LijResult<String> {
     let log = ClosedChannelLog::new(storage.clone());
     let r = log
@@ -13150,6 +13212,30 @@ pub async fn coop_cpfp(
         return Ok(done(true, false, "a speed-up child was already sent", 0, 0, 0, Some(t)));
     }
     let age = h.tip.saturating_sub(r.close_seen_height.unwrap_or(h.tip));
+    if when_due {
+        // v415: the chain itself first. A close that has confirmed needs no speed-up (the record learns of it at the
+        // hold's next pass); a chain that cannot be asked means nothing is sent this time. A record that does not hold
+        // its funding output (one written before that field was kept) cannot be asked about: the rule alone decides.
+        if let Some(ftxo) = r.funding_txo_hex.clone() {
+            let mut parts = ftxo.split(':');
+            let ftxid_hex = parts.next().unwrap_or("");
+            let fvout: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            match h.independent.fetch_tx_outspends(ftxid_hex).await {
+                Ok(spends) => {
+                    let confirmed = spends
+                        .get(fvout as usize)
+                        .map(|sp| sp.spent && sp.status.as_ref().map(|st| st.confirmed).unwrap_or(false))
+                        .unwrap_or(false);
+                    if confirmed {
+                        return Ok(done(true, false, "already confirmed", 0, 0, 0, None));
+                    }
+                }
+                Err(e) => {
+                    return Ok(done(true, false, &format!("the chain could not be asked: {e}"), 0, 0, 0, None));
+                }
+            }
+        }
+    }
     if !force {
         if !COOP_CPFP_AUTO.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(done(true, false, "automatic speed-up is off", 0, 0, 0, None));
@@ -13198,6 +13284,10 @@ pub async fn coop_cpfp(
     }
     if !force && target_vb <= parent_rate_vb + parent_rate_vb / 4 + 1 {
         return Ok(done(true, false, "not needed at the current fee rate", child_fee, parent_rate_vb, target_vb, None));
+    }
+    if when_due && !coop_fast_due(age, parent_fee, parent.weight().to_wu(), target_kw) {
+        // v415: no block has passed since the close and it pays the fast rate or more — asked again at the next look
+        return Ok(done(true, false, "not due: no block has passed since the close and it pays the fast rate", child_fee, parent_rate_vb, target_vb, None));
     }
     if !send {
         return Ok(done(true, true, "ready", child_fee, parent_rate_vb, target_vb, None));
