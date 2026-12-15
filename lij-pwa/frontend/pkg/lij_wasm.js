@@ -2783,6 +2783,60 @@ export class LijWalletHandle {
         }
     }
     /**
+     * v416 (F2): the page's word after it asked the old provider to close one channel (`funding_txo`): `ok` — the
+     * provider took the request, the wallet waits `wait_secs` from now; not `ok` — the wallet publishes its own
+     * transaction at its next look. Answers the stops.
+     * @param {string} channel_id_hex
+     * @param {boolean} ok
+     * @returns {string}
+     */
+    move_stop_asked(channel_id_hex, ok) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(channel_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_move_stop_asked(this.__wbg_ptr, ptr0, len0, ok);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * v416 (F2): the old channels of moves that stopped after their close was asked for, closed on this phone
+     * without publishing — `[]` when none, else `[{"channel_id","provider","funding_txo","sats","why",
+     * "stopped_unix","asked_unix","ask_failed","published_unix","spent_by","confirmed","publish_from_unix",
+     * "wait_secs","now_unix"}]`. `publish_from_unix`: when this wallet publishes its own transaction if nobody has
+     * closed the channel before (null once a transaction that closes it is seen).
+     * @returns {string}
+     */
+    move_stops_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_move_stops_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * v394: end the move's record — the move is done, or it was given up. Safe when none is stored. (The engine
      * clears it by itself when that provider becomes the provider in use, and stops honouring it after a day.)
      */
@@ -4910,6 +4964,34 @@ export class LijWalletHandle {
         }
     }
     /**
+     * A "closed" record of the plan key, found when the plan server does not answer: the subscription has ended.
+     * @param {string} sub_key
+     * @param {string} record_json
+     * @returns {string}
+     */
+    subs_closed_take(sub_key, record_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(sub_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(record_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_closed_take(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * A scanned or pasted code. {"kind":"plan","url","host","signup"} for `lijoxsubs://…`;
      * {"kind":"signin","host","path","k1","plan_id"} for `lijoxsubs-auth://…`.
      * @param {string} code
@@ -5215,6 +5297,121 @@ export class LijWalletHandle {
         }
     }
     /**
+     * A SUBSCRIBER'S WALLET FOLLOWS A "MOVED" RECORD, step 1: the record is checked against the plan key, and the
+     * sync request for the NEW server is signed. → {url, body, server, node}. Nothing is changed.
+     * @param {string} sub_key
+     * @param {string} record_json
+     * @returns {string}
+     */
+    subs_moved_begin(sub_key, record_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(sub_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(record_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_moved_begin(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Step 2: the new server's sync answer. The plan's server and terms are replaced only when every check of
+     * `take_moved` holds; anything else leaves the record as it was. Answers the card.
+     * @param {string} sub_key
+     * @param {string} record_json
+     * @param {string} answer_json
+     * @returns {string}
+     */
+    subs_moved_done(sub_key, record_json, answer_json) {
+        let deferred5_0;
+        let deferred5_1;
+        try {
+            const ptr0 = passStringToWasm0(sub_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(record_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(answer_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_moved_done(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            var ptr4 = ret[0];
+            var len4 = ret[1];
+            if (ret[3]) {
+                ptr4 = 0; len4 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred5_0 = ptr4;
+            deferred5_1 = len4;
+            return getStringFromWasm0(ptr4, len4);
+        } finally {
+            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+        }
+    }
+    /**
+     * What this subscription's wallet asks a Nostr relay for when its plan server does not answer.
+     * @param {string} sub_key
+     * @returns {string}
+     */
+    subs_notice_filter(sub_key) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(sub_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_notice_filter(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * An event a relay answered with, checked: it must be the plan key's own event for this plan. → the record it
+     * carries, as text (a moved record goes to subs_moved_begin, a closed one to subs_closed_take).
+     * @param {string} sub_key
+     * @param {string} event_json
+     * @returns {string}
+     */
+    subs_notice_read(sub_key, event_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(sub_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(event_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_notice_read(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * The wallet user tapped Pay on Review. The answer is checked AGAIN (never a page's copy of a check), and the
      * payment number is recorded as on its way — refused when that number is paid or on its way already, and while
      * the subscription waits for its sync after a restore. Answers {pr, payment_hash, amount_msat, n}: the page
@@ -5293,6 +5490,65 @@ export class LijWalletHandle {
         }
     }
     /**
+     * The seller ended this subscription and owes a refund: the address it is to be paid to, signed like any end.
+     * `refund_to` is JSON {"lnaddr":…} | {"pr":…} | {"addr":…}. → {url, body}; kept and repeated by subs_end_again
+     * until the merchant answers (subs_end_done).
+     * @param {string} sub_key
+     * @param {string} refund_to
+     * @returns {string}
+     */
+    subs_refund_address_body(sub_key, refund_to) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(sub_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(refund_to, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_refund_address_body(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * The subscribers of one plan as carried entries, each signed with the selling key ({entries, refused}).
+     * `state_json` is the OLD sidecar's `state` answer, or "" to use this phone's own records.
+     * @param {string} plan_id
+     * @param {string} state_json
+     * @returns {string}
+     */
+    subs_seller_carried(plan_id, state_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(plan_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(state_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_seller_carried(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * A subscriber's end, checked before the seller is shown a refund to pay: {when, refund_to}. The end must carry
      * the subscription key's own signature — the sidecar's word alone moves no money.
      * @param {string} plan_id
@@ -5335,6 +5591,31 @@ export class LijWalletHandle {
         }
     }
     /**
+     * The "closed" record of one plan, signed with the selling key: the seller ended it.
+     * @param {string} plan_id
+     * @returns {string}
+     */
+    subs_seller_closed_record(plan_id) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(plan_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_seller_closed_record(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * The seller's side as the page shows it: {on, plan_key, next_index, plans:[{plan_id, closed, versions:[{terms,
      * terms_sig, terms_digest, made_at}]}], subscribers, waiting, received}.
      * @returns {string}
@@ -5355,6 +5636,106 @@ export class LijWalletHandle {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The `move-in` request for the NEW provider's sidecar: every version of every plan signed again for
+     * `new_node`, with its dates. Nothing is kept on this phone by this call.
+     * @param {string} new_node
+     * @returns {string}
+     */
+    subs_seller_move_in(new_node) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(new_node, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_seller_move_in(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * The new provider's sidecar holds the moved plans: from here they are this phone's plans. True when anything
+     * changed.
+     * @param {string} new_node
+     * @returns {boolean}
+     */
+    subs_seller_move_keep(new_node) {
+        const ptr0 = passStringToWasm0(new_node, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_subs_seller_move_keep(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
+     * The "moved" record of one plan, signed with the selling key: where it is served now and the node paid now.
+     * @param {string} plan_id
+     * @param {string} server
+     * @param {string} node
+     * @returns {string}
+     */
+    subs_seller_moved_record(plan_id, server, node) {
+        let deferred5_0;
+        let deferred5_1;
+        try {
+            const ptr0 = passStringToWasm0(plan_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(server, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(node, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_seller_moved_record(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            var ptr4 = ret[0];
+            var len4 = ret[1];
+            if (ret[3]) {
+                ptr4 = 0; len4 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred5_0 = ptr4;
+            deferred5_1 = len4;
+            return getStringFromWasm0(ptr4, len4);
+        } finally {
+            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+        }
+    }
+    /**
+     * The Nostr event that carries a record of this seller's plan, written and signed by the selling key.
+     * @param {string} plan_id
+     * @param {string} record_json
+     * @returns {string}
+     */
+    subs_seller_notice_event(plan_id, record_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(plan_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(record_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_subs_seller_notice_event(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -7268,7 +7649,7 @@ function __wbg_get_imports() {
             console.warn(arg0, arg1, arg2, arg3);
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2896, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2900, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed);
             return ret;
         },
@@ -7279,16 +7660,16 @@ function __wbg_get_imports() {
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("ErrorEvent")], shim_idx: 16, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_338);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 16, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_325);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2542, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2546, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f);
             return ret;
         },
@@ -7331,12 +7712,12 @@ function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4(arg0, arg
     wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_338(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_338(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_325(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_325(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed(arg0, arg1, arg2) {

@@ -5353,6 +5353,24 @@ impl LijNode {
                 coop_hold_maintain(storage, indep, bc, fee, cm, tip, root_key, network, counter).await;
             });
         }
+        // v416 (F2): the watch of the stopped moves' old channels — the provider's close is seen, or after the set time
+        // the wallet publishes its own transaction (move_stop_maintain)
+        #[cfg(target_arch = "wasm32")]
+        if tick_count % 30 == 11 {
+            use std::sync::atomic::Ordering as O;
+            let began = match MOVE_STOP_SESSION_BEGAN.load(O::Relaxed) { 0 => { let n = current_time_secs(); MOVE_STOP_SESSION_BEGAN.store(n, O::Relaxed); n } b => b };
+            if !crate::move_close::load_stops(&*self.storage).is_empty() && !MOVE_STOP_BUSY.swap(true, O::Relaxed) {
+                let storage = self.storage.clone();
+                let indep = self.independent.clone();
+                let bc = self.broadcaster.clone();
+                let fee = self.fee_estimator.clone();
+                let cm = self.chain_monitor.clone();
+                crate::perf::spawn("background_tick#11", async move {
+                    move_stop_maintain(storage, indep, bc, fee, cm, began).await;
+                    MOVE_STOP_BUSY.store(false, O::Relaxed);
+                });
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         if tick_count % 30 == 7 {
             let storage = self.storage.clone();
@@ -5557,10 +5575,61 @@ impl LijNode {
         if c.user_channel_id & UCID_POOL_FUNDED_BIT == 0 { return Err(LijError::Node("not a pool channel".into())); }
         if c.is_channel_ready || c.confirmations.unwrap_or(0) > 0 { return Ok(false); }
         if let Ok(mut d) = self.pool_drops.lock() { d.insert(channel_id); }
+        // v416 (F5, DP 2026-12-12: "one never-funded list for JIT, Mix and Way 2, carried in the kit"): a pool channel
+        // whose funding output is already named (a monitor may be written) goes on the list JIT keeps, so its monitor
+        // leaves the kit, the balances and the sweeps and is archived at the next start. Until v415 such a channel
+        // stayed in every Black start kit: nothing on the chain can show a funding that never existed as spent. Every
+        // caller of this function holds the proof that the funding can never reach the chain (this phone never signed
+        // the transaction; or its coin went elsewhere, six blocks deep). A channel with no funding output named has no
+        // monitor: dropped as before.
+        if let Some(txo) = c.funding_txo {
+            let op_key = crate::jit_funding::outpoint_key(&txo.txid.to_string(), txo.index as u32);
+            return self.pool_drop_never_funded(&channel_id, &c.counterparty.node_id, &op_key, why);
+        }
         cm.force_close_without_broadcasting_txn(&channel_id, &c.counterparty.node_id, format!("LiJ: pool channel dropped ({why})"))
             .map_err(|e| LijError::Node(format!("the pool channel could not be dropped: {e:?}")))?;
         log::info!("[mix] pool channel {channel_id_hex} dropped: {why}");
         Ok(true)
+    }
+
+    /// v416 (F5): the drop of a pool channel (Mix, or the new channel of a move) whose funding output is named — the
+    /// steps of `jit_drop_never_funded`, in the same order: the list's entry FIRST, then the close without publishing,
+    /// then the manager saved without the channel, and only then the entry marked `closed` (the state in which its
+    /// monitor is hidden and may be archived at a start). A close that fails takes the entry off again and is an
+    /// error, as before v416.
+    fn pool_drop_never_funded(&self, channel_id: &ChannelId, counterparty: &bitcoin::secp256k1::PublicKey, op_key: &str, why: &str) -> LijResult<bool> {
+        let cm = self.channel_manager.as_ref().ok_or_else(|| LijError::Node("ChannelManager not initialized".into()))?;
+        let channel_id_hex = hex::encode(channel_id.0);
+        {
+            let mut m = self.never_funded.lock().map_err(|_| LijError::Node("the never-funded list could not be read".into()))?;
+            m.insert(op_key.to_string(), crate::jit_funding::NeverFunded {
+                channel_id: channel_id_hex.clone(),
+                counterparty: hex::encode(counterparty.serialize()),
+                at_ms: current_time_secs() * 1000,
+                how: "pool".to_string(),
+                archived: false,
+                closed: false,
+            });
+            crate::jit_funding::save_never_funded(&*self.storage, &m);
+        }
+        match cm.force_close_without_broadcasting_txn(channel_id, counterparty, format!("LiJ: pool channel dropped ({why})")) {
+            Ok(()) => {
+                let saved = self.persist_channel_manager();
+                if let Ok(mut m) = self.never_funded.lock() {
+                    if let Some(r) = m.get_mut(op_key) { r.closed = saved.is_ok(); }
+                    crate::jit_funding::save_never_funded(&*self.storage, &m);
+                }
+                match saved {
+                    Ok(()) => log::info!("[mix] pool channel {channel_id_hex} (funding {op_key}) dropped: {why} — on the never-funded list; the manager is saved without it; its monitor leaves the kit and is archived at the next start"),
+                    Err(e) => log::error!("[mix] pool channel {channel_id_hex} (funding {op_key}) dropped ({why}) but the manager could not be saved ({e}) — the entry stays open; the next start reconciles it"),
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                if let Ok(mut m) = self.never_funded.lock() { m.remove(op_key); crate::jit_funding::save_never_funded(&*self.storage, &m); }
+                Err(LijError::Node(format!("the pool channel could not be dropped: {e:?}")))
+            }
+        }
     }
 
     /// Open an outbound channel to the active LSP, funded from our on-chain
@@ -5846,7 +5915,7 @@ impl LijNode {
         let rec = crate::move_close::MoveClose {
             new_provider, old_provider, old_channel_id: old_channel_id_hex.to_lowercase(), amount_sats, nonce,
             new_channel_id: None, funding_script: None, promised_txid: None, promised_vout: None, closing_fee_sats: own_fee_sats,
-            state: crate::move_close::State::Opening, failed_why: None, began_unix: now, held_unix: None,
+            state: crate::move_close::State::Opening, failed_why: None, began_unix: now, held_unix: None, close_asked: false,
         };
         crate::move_close::save(&*self.storage, &rec)?;
         log::info!("[move-close] begun: channel {} ({} sats{}, with {}…) into a new channel with {} ({}…), opening #{nonce}",
@@ -5895,6 +5964,9 @@ impl LijNode {
         if !r.fail(why) { return; }
         self.signer_provider.close_guard().clear_move();
         if let Ok(id) = parse_channel_id_hex(&r.old_channel_id) { lightning::ln::channelmanager::lij_fixed_close_fee::remove(&id); }   // v399
+        // v416 (F2): an old channel whose close was already asked for is closed here WITHOUT PUBLISHING; the page asks
+        // the old provider to close it, and the wallet publishes its own transaction only after the set time
+        let stopped = self.move_stop_begin(r, why);
         // the new channel, never funded, is dropped: by its opening number when the move was begun on this page; else —
         // after a reload — by its id, and only a channel that carries the move's own mark
         let this_run = r.nonce != 0 && MOVE_NONCE_THIS_RUN.load(std::sync::atomic::Ordering::Relaxed) == r.nonce;
@@ -5908,7 +5980,75 @@ impl LijNode {
         log::info!("[move-close] the new channel {}", if dropped { "is dropped (it was never funded)" } else { "was not there to drop" });
         if let Err(e) = crate::move_close::save(&*self.storage, r) { log::warn!("[move-close] the record could not be written: {e}"); }
         log::warn!("[move-close] ENDED without the transaction — {why}. The old channel {}: {}", r.old_channel_id,
-            if r.funding_script.is_some() && r.state == crate::move_close::State::Failed { "if its close was already asked for, it is not signed for the new channel and ends by the wallet's own close by force" } else { "untouched" });
+            if stopped { "its close was already asked for: it is closed on this phone without publishing, its provider is asked to close it, and the wallet publishes its own transaction only if the provider has not closed it in ten minutes (v416)" }
+            else if r.funding_script.is_some() && r.state == crate::move_close::State::Failed { "if its close was already asked for, it is not signed for the new channel and ends by the wallet's own close by force" } else { "untouched" });
+    }
+
+    /// v416 (F2 — docs/design/balance-transfer/balance-transfer-r6.md; `move_close::MoveStop`): THE OLD CHANNEL OF A
+    /// MOVE THAT STOPPED. Only a channel whose close THIS MOVE asked for (`close_asked` on its record; it is shutting
+    /// down, for a script the rule will never sign again) and that carries no payment: it is closed on this phone WITHOUT PUBLISHING — the
+    /// wallet keeps its signed transaction and its watch of the channel — and a record is written. A channel that is
+    /// not shutting down is untouched and stays open, as before. Answers whether the channel was closed this way.
+    /// The record is written FIRST: a reload between the record and the close finds a channel the library still
+    /// holds and ends in its own time, as before v416, and a record that sees that close.
+    fn move_stop_begin(&self, r: &crate::move_close::MoveClose, why: &str) -> bool {
+        // only a close THIS MOVE asked for: a channel that is shutting down for another reason — a cooperative close its
+        // provider began, which pays an address of the 12 words and which the rule signs — is left to finish
+        if !r.close_asked { return false; }
+        let Some(cm) = self.channel_manager.as_ref() else { return false };
+        let Ok(id) = parse_channel_id_hex(&r.old_channel_id) else { return false };
+        let Some(c) = cm.list_channels().into_iter().find(|c| c.channel_id == id) else { return false };
+        if matches!(c.channel_shutdown_state, None | Some(lightning::ln::channel_state::ChannelShutdownState::NotShuttingDown)) { return false; }
+        let Some(txo) = c.funding_txo else { return false };
+        if !c.pending_inbound_htlcs.is_empty() || !c.pending_outbound_htlcs.is_empty() {
+            log::warn!("[move-close] F2: the old channel {} carries a payment — it is left to the library, as before v416", r.old_channel_id);
+            return false;
+        }
+        let stop = crate::move_close::MoveStop {
+            channel_id: r.old_channel_id.clone(),
+            provider: hex::encode(c.counterparty.node_id.serialize()),
+            funding_txo: format!("{}:{}", txo.txid, txo.index),
+            sats: c.lij_value_to_self_msat / 1000,
+            why: why.to_string(),
+            stopped_unix: current_time_secs(),
+            asked_unix: None, ask_failed: false, published_unix: None, spent_by: None, confirmed: false, confirmed_unix: None,
+        };
+        match crate::move_close::add_stop(&*self.storage, stop) {
+            Ok(_) => {}
+            Err(e) => { log::warn!("[move-close] F2: the stop's record could not be written ({e}) — the old channel is left to the library, as before v416"); return false; }
+        }
+        match cm.force_close_without_broadcasting_txn(&id, &c.counterparty.node_id, "LiJ: the move to another provider stopped; this channel is closed and its provider is asked to close it".to_string()) {
+            Ok(()) => {
+                self.manager_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                log::warn!("[move-close] F2: the old channel {} (funding {}:{}) is closed on this phone WITHOUT PUBLISHING — {} sats on this wallet's side; its provider is asked to close it", r.old_channel_id, txo.txid, txo.index, c.lij_value_to_self_msat / 1000);
+                true
+            }
+            Err(e) => {
+                // the library keeps the channel and ends it in its own time, as before v416: no record of a stop
+                let mut list = crate::move_close::load_stops(&*self.storage);
+                list.retain(|s| !s.channel_id.eq_ignore_ascii_case(&r.old_channel_id));
+                let _ = crate::move_close::save_stops(&*self.storage, &list);
+                log::warn!("[move-close] F2: the old channel {} could not be closed without publishing ({e:?}) — it is left to the library, as before v416", r.old_channel_id);
+                false
+            }
+        }
+    }
+
+    /// v416 (F2): the stops for the page — `[]` when none, else one entry for each old channel closed on this phone
+    /// without publishing: `{"channel_id","provider","funding_txo","sats","why","stopped_unix","asked_unix",
+    /// "ask_failed","published_unix","spent_by","confirmed","publish_from_unix","wait_secs","now_unix"}`.
+    pub fn move_stops_json(&self) -> String {
+        let now = current_time_secs();
+        let began = match MOVE_STOP_SESSION_BEGAN.load(std::sync::atomic::Ordering::Relaxed) { 0 => now, b => b };
+        crate::move_close::stops_json(&crate::move_close::load_stops(&*self.storage), now, began)
+    }
+
+    /// v416 (F2): the page's word after it asked the old provider to close the channel — taken (`ok`: the ten minutes
+    /// run from now) or not (the wallet publishes its own transaction at its next look). Answers the stops.
+    pub fn move_stop_asked(&self, channel_id_hex: &str, ok: bool) -> LijResult<String> {
+        let changed = crate::move_close::note_asked(&*self.storage, channel_id_hex, ok, current_time_secs())?;
+        if changed { log::info!("[move-close] F2: the old provider {} the request to close {}", if ok { "took" } else { "did NOT take" }, channel_id_hex); }
+        Ok(self.move_stops_json())
     }
 
     /// Tell the library the signer may be asked again for the old channel's closing signature.
@@ -6019,7 +6159,14 @@ impl LijNode {
                             cm.close_channel_with_feerate_and_script(&id, &pk, None, Some(shutdown)).map_err(|e| LijError::Node(format!("{e:?}")))
                         })();
                         match asked {
-                            Ok(()) => { log::info!("[move-close] NAMED: the close of {} is asked for, paying the new channel's funding script ({} sats)", r.old_channel_id, r.amount_sats); self.manager_dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
+                            Ok(()) => {
+                                log::info!("[move-close] NAMED: the close of {} is asked for, paying the new channel's funding script ({} sats)", r.old_channel_id, r.amount_sats);
+                                // v416 (F2): on the record BEFORE the manager is written with the shutdown — a stop from here on finds an
+                                // old channel that this move itself made unable to close cooperatively (move_stop_begin)
+                                r.close_asked = true;
+                                if let Err(e) = crate::move_close::save(&*self.storage, &r) { log::warn!("[move-close] the record could not be written: {e}"); }
+                                self.manager_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                             Err(e) => { self.move_close_end(&mut r, &format!("the old channel's close could not be asked for: {e}")); return; }
                         }
                     },
@@ -10110,6 +10257,15 @@ impl LijNode {
                 Some(a) => serde_json::json!({ "pubkey": a.info.pubkey, "endpoint": a.info.endpoint }),
                 None => serde_json::Value::Null,
             });
+            // v416 (F5): the funding outputs of the channels this copy dropped as never funded (JIT, Mix, a move) — the
+            // drops that are done. A merge leaves a channel on this list out of every kit (kit_merge::merge); absent
+            // when this copy has none, so a kit without any is unchanged.
+            let never: Vec<String> = self.never_funded.lock().map(|m| {
+                let mut v: Vec<(u64, String)> = m.iter().filter(|(_, r)| r.closed).map(|(k, r)| (r.at_ms, k.clone())).collect();
+                v.sort_by(|a, b| b.cmp(a));   // the newest first: a list past its cap loses its oldest
+                v.into_iter().take(crate::kit_merge::NEVER_FUNDED_MAX).map(|x| x.1).collect()
+            }).unwrap_or_default();
+            if !never.is_empty() { obj.insert("never_funded".into(), serde_json::json!(never)); }
         }
         Ok(kit)
     }
@@ -11139,6 +11295,11 @@ pub const UCID_MOVE_FUNDED_BIT: u128 = 1u128 << 125;
 /// begun before a reload — the numbers start again with each page, so the record's own number then points at
 /// nothing, or at a channel of a Mix pool, and is never used to look a channel up or to drop one.
 static MOVE_NONCE_THIS_RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// v416 (F2): when this session's watch of the stopped moves began (unix seconds; 0 until its first look), and
+/// whether a look is under way.
+static MOVE_STOP_SESSION_BEGAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static MOVE_STOP_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// v397: the highest closing fee rate `close_channel_at_rate` takes (sat/vB) — a typing slip is not paid.
 pub const CLOSE_RATE_MAX_SAT_VB: u32 = 500;
@@ -13301,6 +13462,74 @@ pub async fn coop_cpfp_mode(
             Ok(done(true, true, "sent", fee, parent_rate_vb, target_vb, Some(child)))
         }
         Err(e) => Ok(done(false, true, &format!("send failed: {e}"), child_fee, parent_rate_vb, target_vb, None)),
+    }
+}
+
+/// v416 (F2): one look at every stopped move's old channel (`move_close::MoveStop`) whose close is not in a block.
+/// A transaction that spends the funding output is seen → noted (the provider's close, or any other); nothing is
+/// published over it. None is seen and the time has come (`MoveStop::step`: ten minutes from the page's ask; at once
+/// when the provider did not take the request; never while the chain cannot be read, short of one more wait) → the
+/// wallet's own latest transaction is published from its monitor, exactly what the library did by itself before
+/// v416, only later. The list is read again before it is written: the page's word may have been noted meanwhile.
+#[cfg(target_arch = "wasm32")]
+async fn move_stop_maintain(
+    storage: Arc<dyn LijStorage>,
+    indep: Arc<IndependentClient>,
+    bc: Arc<LijBroadcaster>,
+    fee: Arc<LijFeeEstimator>,
+    cm: Option<Arc<LijChainMonitor>>,
+    session_began: u64,
+) {
+    use crate::move_close::{load_stops, save_stops, StopStep};
+    let now = current_time_secs();
+    // (channel, the spend seen and whether it is in a block, published now)
+    let mut found: Vec<(String, Option<(String, bool)>, bool)> = Vec::new();
+    for s in load_stops(&*storage).iter().filter(|s| !s.confirmed) {
+        let mut parts = s.funding_txo.split(':');
+        let (Some(ftxid_hex), Some(vout)) = (parts.next(), parts.next().and_then(|v| v.parse::<u32>().ok())) else { continue };
+        let Ok(funding_txid) = ftxid_hex.parse::<bitcoin::Txid>() else { continue };
+        let short = &s.channel_id[..12.min(s.channel_id.len())];
+        let (chain_read, spend) = match indep.fetch_tx_outspends(ftxid_hex).await {
+            Ok(sp) => (true, sp.get(vout as usize).filter(|o| o.spent).map(|o| (o.txid.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "unknown".to_string()), o.status.as_ref().map(|st| st.confirmed).unwrap_or(false)))),
+            Err(e) => { log::warn!("move-stop: {short}: the chain could not be read ({e})"); (false, None) }
+        };
+        if let Some((txid, confirmed)) = spend {
+            if s.spent_by.as_deref() != Some(txid.as_str()) || confirmed {
+                log::info!("move-stop: {short}: the funding output is spent by {} ({}) — nothing is published by this wallet", &txid[..12.min(txid.len())], if confirmed { "in a block" } else { "in the mempool" });
+            }
+            found.push((s.channel_id.clone(), Some((txid, confirmed)), false));
+            continue;
+        }
+        if s.step(now, session_began, chain_read, false) != StopStep::Publish { continue; }
+        let outpoint = lightning::chain::transaction::OutPoint { txid: funding_txid, index: vout as u16 };
+        let mut published = false;
+        if let Some(cm) = cm.as_ref() {
+            // monitors are keyed by channel id; find the one on this funding outpoint (as coop_hold_maintain does)
+            let monitor = cm.list_monitors().into_iter().find_map(|cid| cm.get_monitor(cid).ok().filter(|m| m.get_funding_txo() == outpoint));
+            if let Some(monitor) = monitor {
+                let logger = std::sync::Arc::new(LijLogger);
+                monitor.broadcast_latest_holder_commitment_txn(&bc, &fee, &logger);
+                published = true;
+            }
+        }
+        log::warn!("move-stop: {short}: nobody has closed the channel ({}) — this wallet's own transaction published={published}",
+            if s.ask_failed { "its provider did not take the request" } else if s.asked_unix.is_some() { "ten minutes after its provider was asked" } else { "its provider was never asked" });
+        if published { found.push((s.channel_id.clone(), None, true)); }
+    }
+    let mut list = load_stops(&*storage);
+    let mut changed = false;
+    for (id, spend, published) in found {
+        let Some(s) = list.iter_mut().find(|s| s.channel_id == id) else { continue };
+        if let Some((txid, confirmed)) = spend {
+            if s.spent_by.as_deref() != Some(txid.as_str()) { s.spent_by = Some(txid); changed = true; }
+            if confirmed && !s.confirmed { s.confirmed = true; s.confirmed_unix = Some(now); changed = true; }
+        }
+        if published { s.published_unix = Some(now); changed = true; }
+    }
+    let before = list.len();
+    list.retain(|s| !s.is_over(now));
+    if changed || list.len() != before {
+        if let Err(e) = save_stops(&*storage, &list) { log::warn!("move-stop: the list could not be written: {e}"); }
     }
 }
 

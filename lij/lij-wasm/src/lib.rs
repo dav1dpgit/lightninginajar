@@ -159,7 +159,9 @@ pub fn lij_init() {
 /// (an incremental build that skipped WASM regen). Bump on every WASM rebuild.
 #[wasm_bindgen]
 pub fn wasm_build_version() -> String {
-    "phase11-v415".to_string()  // v415 (S77 Fri 2026-12-11, DP 07:11 "Fix UX items 2,3,4,6,7,8,9,10, all in one pass. Go"): (1) "FASTER" AT A MUTUAL CLOSE SENDS THE SPEED-UP ONLY WHEN IT IS DUE (his item 3) — coop_cpfp_when_due (lij_core::node::coop_cpfp_mode, coop_fast_due): the chain is asked first whether the close has confirmed (then nothing is sent); nothing is due while no block has passed since the close was seen AND the closing transaction's own fee rate (sats per 1000 weight, rounded down) is at or above the fast rate — the wallet has a fee rate, not a likelihood, and this stands for "very likely in the next block"; a block that passes without the close, or a fast rate above the close's own, makes it due; a chain that cannot be asked sends nothing this time. coop_cpfp (Speed up in the close's details, the automatic dial) is as it was, line for line. (2) THE SYNC CALL THAT FINISHES THE ON-CHAIN HISTORY HANDS BACK AT ONCE (his item 2): it scans no silent-payment block, so the page hears "history complete" at that moment; the next call scans. Nothing stored changes shape.
+    "phase11-v417".to_string()  // v417 (S78 Tue 2026-12-15, DP 06:04 "On your six positions, agreed with all six. Go." — F4 of balance-transfer-r6/r9, format round 6 of LIJOX Subscriptions: a seller's plans move to another provider (every version signed again for the new node, the "moved" record, the carried entries; the phone now keeps each subscriber's signed agreement), a subscriber's wallet follows a "moved" record only with every check, a "closed" record, the refund address after the seller ended. No change to the checks on an invoice, to the sending of a payment or to the taking of one.)
+    // "phase11-v416".to_string()  // v416 (S78 Mon 2026-12-14, DP 18:35 "Do all of the LSP switch and channel close fixes in one go, F1 through F7, first. Now."; 20:02 "we did all the plans already, so carry on to the end"; his rulings of 12-12 in docs/design/balance-transfer/balance-transfer-r6.md): (1) F2 — A MOVE THAT STOPS AFTER THE OLD CHANNEL'S CLOSE WAS ASKED FOR no longer ends in this wallet's own close by force at once. The old channel is closed on this phone WITHOUT PUBLISHING (move_close_end → move_stop_begin; the wallet keeps its signed transaction and its watch), a record is written (move_close::MoveStop, lij_move_stops_v1), the page asks the old provider to close that one channel (adapter 0.153.0: its transaction pays this wallet at once, to an address of the 12 words) and says so (move_stop_asked); the engine publishes the wallet's own transaction only when nobody has closed the channel ten minutes after that request — at once when the provider did not take it — and never over a close it can see (move_stop_maintain, every 30 ticks). Only a channel whose close THIS MOVE asked for (`close_asked` on the move's record), that is shutting down and carries no payment; a channel whose close the move never asked for — or that its provider is closing to an address of the 12 words — is left as before; a released move is not touched. New exports: move_stops_json, move_stop_asked. (2) F5 — ONE NEVER-FUNDED LIST FOR JIT, MIX AND A MOVE: a pool channel dropped after its funding output was named (Mix, or the new channel of a move) goes on the list JIT keeps (pool_drop_never_funded), so its monitor leaves the kit, the balances and the sweeps and is archived at the next start; the Black start kit carries the list (`never_funded`), a merge joins the lists of every copy and no longer carries a channel only a held kit has whose funding is on it (kit_merge::merge; report `never_funded_dropped`). (3) THE ON-CHAIN SEND'S MINIMUM, FOUR FAULTS (DP 21:52 "Fix four and keep the 1-sat minimum, with the next engine release"; onchain_send::plan_send): the minimum an output carries is the destination's own (dest_min_sats: 294 sats to a bc1q… address, 330 to a taproot, P2WSH or silent-payment address, 540 to a P2SH address, 546 to a legacy address — until v415 one figure, 294, for all); it is asked of ONE recipient too (until v415 only of several: a send under it was built and no node relayed it); a Max whose remainder is EXACTLY the minimum is sent (`<=` refused it); a Max whose remainder is under the minimum says how much is left and what the minimum is (it said "nothing left to send after the fee"). The 1 sat/vB fee floor and the rounding of a rate are as they were. (4) THE FEE COUNTS THE REAL SIZE OF EACH RECIPIENT'S OUTPUT (DP 22:07 "Yes"; dest_extra_vbytes): until v415 every ordinary address counted as a 31-byte output, so a send to a taproot or P2WSH address paid for 12 bytes less than it has — 110 sats for 122 virtual bytes at the floor, 0.90 sat/vB — and a legacy or P2SH address for 3 or 1 less. A send to a bc1q… address pays what it always did. No Lightning payment path is changed.
+    // "phase11-v415".to_string()  // v415 (S77 Fri 2026-12-11, DP 07:11 "Fix UX items 2,3,4,6,7,8,9,10, all in one pass. Go"): (1) "FASTER" AT A MUTUAL CLOSE SENDS THE SPEED-UP ONLY WHEN IT IS DUE (his item 3) — coop_cpfp_when_due (lij_core::node::coop_cpfp_mode, coop_fast_due): the chain is asked first whether the close has confirmed (then nothing is sent); nothing is due while no block has passed since the close was seen AND the closing transaction's own fee rate (sats per 1000 weight, rounded down) is at or above the fast rate — the wallet has a fee rate, not a likelihood, and this stands for "very likely in the next block"; a block that passes without the close, or a fast rate above the close's own, makes it due; a chain that cannot be asked sends nothing this time. coop_cpfp (Speed up in the close's details, the automatic dial) is as it was, line for line. (2) THE SYNC CALL THAT FINISHES THE ON-CHAIN HISTORY HANDS BACK AT ONCE (his item 2): it scans no silent-payment block, so the page hears "history complete" at that moment; the next call scans. Nothing stored changes shape.
     // "phase11-v414".to_string()  // v414 (S76 Thu 2026-12-10, DP 16:19 "Yes on both"): (1) THE PAYER'S NOTE OF A PAYMENT THAT CAME ON THIS WALLET'S STATIC INVOICE is kept for its row in RECENT — read where the payment HAS BEEN TAKEN (the PaymentClaimed arm), never where a payment is taken or sent back; only a note that is not one of this wallet's own entry tags, not blank, and only when no record exists for the hash; its first 280 letters. (2) A static invoice that names more than 6 routes for "a payment is waiting" is no longer refused at Send: the first 6 are handed to the provider (lijox.offer_hold takes 1 to 6). No other line changes.
     // "phase11-v413".to_string()  // v413 (S76 Thu 2026-12-10, BOLT 12 Step 3, the PAYING side — DP 2026-12-09 16:22 "offline holds where the capital wasn't tied up beyond the payer's node", 22:03 "Agree on at most 3 days"; 2026-12-10 01:19 "continue on through 2, 3 and 4. Be careful"; docs/design/bolt12/step3-r3.md sections 3 and 4, step3-r5.md): A PAYMENT ON A STATIC INVOICE IS HELD AT THIS WALLET'S OWN PROVIDER UNTIL THE PAYEE'S WALLET OPENS. (1) offers.rs: a static invoice that answers one of this wallet's own requests is put aside (offers_stage0.rs — it is NOT handed to the library, whose own async sending this wallet could not move) and held against the request at the node's next look (Asks::static_back: for the same code as the request — the library's own test, lij_is_from_same_offer, a public door added to the library copy — and in date); the request itself is kept from the moment it is made (set_request), because the payment carries it inside; the payment's secret is 32 fresh random bytes picked here and its SHA-256 is the payment hash; OfferPay.held carries the secret, the request, the hold's blocks (HOLD_BLOCKS = 432, about 3 days) and the payee's routes for "a payment is waiting". TAKEN ONLY WHEN THIS WALLET'S PROVIDER HOLDS PAYMENTS (it serves lijox.offer_hold, read when the request is made): otherwise the static invoice is not used and the invoice that follows it is — the payment goes exactly as before v413. (2) node.rs: the hold's blocks are added where the wallet's own added blocks go (hide_ends — the last open hop's delta and what the payee is told); at the two single-route send sites a held payment goes out by the library's twin lij_send_async_with_route (added with v412) — every other payment reaches the unchanged send_payment_with_route lines; a held payment is never split (the shard site refuses it). (3) the send loop: the hold is asked of the provider BEFORE anything is sent (lijox.offer_hold; no plain yes — nothing is sent, in plain words); one try; the page is told it is held (the "held" event, "async": true) and the engine waits for the outcome as it does for a held payment; when it comes back the provider says how the hold ended (lijox.offer_hold_state: cancelled, ran out, sent on and refused, not taken). (4) for the page: offer_hold_cancel(payment_hash), offer_hold_state(payment_hash); offer_state says "held": true with "hold_blocks"; offer_ask_inside takes the static invoice that comes beside the invoice from a payee at this wallet's own provider. NOT CHANGED: every payment on an invoice (BOLT 11, a BOLT 12 invoice of today), the shard path, the route asks, the retry rules, the hold at a payee's provider.
     // "phase11-v412".to_string()  // v412 (S76 Thu 2026-12-10, BOLT 12 Step 3, the RECEIVING side — DP 2026-12-09 17:49 "Way 2 sounds good.", 17:52 "Go with Step 3. Get it all done."; 2026-12-10 01:07 "Go on 1"; docs/design/bolt12/step3-r3.md section 2, step3-r5.md): THIS WALLET'S STATIC INVOICE, AND AN ASYNC PAYMENT ON IT IS TAKEN. (1) the library copy, the ONE changed place (ln/channelmanager.rs, the AsyncBolt12Offer arm — two lines added, none removed): when the library's own check of the payer's request fails, the payment is still taken if the multiple use invoice the request names is signed by one of THIS WALLET'S OWN keys for such invoices (way 2: the Step 2a signing key stays); added beside it: lij_set_own_offer_keys, lij_async_payment_paths, StaticInvoiceBuilder::lij_for_offer_with_keys, InvoiceRequest::lij_verify_as_own, BlindedMessagePath::lij_path_key_at_last, and — for the paying side, not called yet — lij_invoice_request_of and lij_send_async_with_route. (2) node.rs: the library is told the wallet's own keys (offer numbers 0 to 7) at every start; offer_recv_static makes the static invoice for the wallet's first code — signed with the code's key, good for 30 days, 144 blocks stated for the last hop, its routes for "a payment is waiting" ending AT THE PROVIDER (straight, and through the provider's channel node) with the path keys they arrive with there; offer_recv_static_due / _handed / offer_recv_note_async; the state says `async` and `static_made_at`. (3) offers_recv.rs: waiting_routes, static_made_from, static_due; three fields of the record, not written while empty. (4) this file: offer_recv_sync notes the helper's word (`async`, `static_until`) and, after a sync that went through, hands a due static invoice over (lijox.offer_static); what the sync answers is unchanged. NO SENDING LINE AND NO LINE OF THE PAYMENT ARMS IS CHANGED: an async payment arrives with its secret and is taken by the arm that takes a payment with a secret today. Library tests ln/lij_async_tests.rs (5); lij-core offers_recv v412 and the node-level test.
@@ -4003,7 +4005,7 @@ impl LijWalletHandle {
         if s.find(&sub_key).is_none() {
             s.add(lij_core::subscriptions::SubRecord {
                 sub_key: sub_key.clone(), c, plan: plan.clone(), host: pc.host.clone(), signup: pc.signup.clone(), receipt: None, first_due: view.first_due, agreed_at: now,
-                state: "active".into(), payments: Vec::new(), needs_sync: true, plan_url: pc.url.clone(), last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: Vec::new(),
+                state: "active".into(), payments: Vec::new(), needs_sync: true, plan_url: pc.url.clone(), last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: Vec::new(), moved: Vec::new(),
             }).map_err(|e| subs_err("WALLET", e))?;
         }
         s.apply_sync_view(&sub_key, &view, now).map_err(|e| subs_err("WALLET", e))?;
@@ -4040,7 +4042,7 @@ impl LijWalletHandle {
         let mut s = lij_core::subscriptions::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
         s.add(lij_core::subscriptions::SubRecord {
             sub_key: sub_key.clone(), c, plan: plan.clone(), host: pc.host, signup: pc.signup, receipt: agreed.receipt, first_due: agreed.first_due, agreed_at: now,
-            state: "active".into(), payments: Vec::new(), needs_sync: false, plan_url: pc.url, last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: Vec::new(),
+            state: "active".into(), payments: Vec::new(), needs_sync: false, plan_url: pc.url, last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: Vec::new(), moved: Vec::new(),
         }).map_err(|e| subs_err("WALLET", e))?;
         lij_core::subscriptions::save(storage.as_ref(), &s).map_err(|e| subs_err("WALLET", e))?;
         log::info!("[subs] agreed: {} at {} (key {} of this wallet for the plan)", plan.plan_id, plan.server, c);
@@ -4297,7 +4299,7 @@ impl LijWalletHandle {
         let plans: Vec<serde_json::Value> = s.plans.iter().map(|p| serde_json::json!({ "plan_id": p.plan_id, "closed": p.closed,
             "versions": p.versions.iter().map(|v| serde_json::json!({ "terms": v.terms, "terms_sig": v.terms_sig, "terms_digest": v.terms.digest_hex(), "made_at": v.made_at })).collect::<Vec<_>>() })).collect();
         Ok(serde_json::json!({ "on": s.on, "plan_key": lij_core::subscriptions::public_hex(&root_key.subs_seller_key()).map_err(|e| subs_err("WALLET", e))?, "next_index": s.next_index,
-            "plans": plans, "subscribers": s.subscribers, "waiting": s.waiting, "received": s.received }).to_string())
+            "plans": plans, "subscribers": s.subscribers, "waiting": s.waiting, "received": s.received, "node": s.plans_node(), "former_nodes": s.former_nodes() }).to_string())
     }
 
     pub fn subs_seller_set_on(&self, on: bool) -> Result<(), JsValue> {
@@ -4368,6 +4370,131 @@ impl LijWalletHandle {
         let end: serde_json::Value = serde_json::from_str(end_json).map_err(|e| subs_err("BAD_ANSWER", e))?;
         let (when, refund_to) = lij_core::subs_seller::check_end(plan_id, &end).map_err(|e| subs_err("WALLET", e))?;
         Ok(serde_json::json!({ "when": when, "refund_to": refund_to }).to_string())
+    }
+
+    // ── v417 (format round 6; DP 2026-12-15 "agreed with all six. Go."): a seller's plans move to another provider ──
+
+    /// The `move-in` request for the NEW provider's sidecar: every version of every plan signed again for
+    /// `new_node`, with its dates. Nothing is kept on this phone by this call.
+    pub fn subs_seller_move_in(&self, new_node: &str) -> Result<String, JsValue> {
+        let (root_key, storage) = self.subs_handles()?;
+        let s = lij_core::subs_seller::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+        Ok(s.move_in_request(&root_key.subs_seller_key(), new_node).map_err(|e| subs_err("PLAN", e))?.to_string())
+    }
+
+    /// The subscribers of one plan as carried entries, each signed with the selling key ({entries, refused}).
+    /// `state_json` is the OLD sidecar's `state` answer, or "" to use this phone's own records.
+    pub fn subs_seller_carried(&self, plan_id: &str, state_json: &str) -> Result<String, JsValue> {
+        let (root_key, storage) = self.subs_handles()?;
+        let s = lij_core::subs_seller::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+        let state: Option<serde_json::Value> = if state_json.trim().is_empty() { None } else { Some(serde_json::from_str(state_json).map_err(|e| subs_err("BAD_ANSWER", format!("the sidecar's list does not read: {e}")))?) };
+        Ok(s.carried(&root_key.subs_seller_key(), plan_id, state.as_ref()).map_err(|e| subs_err("WALLET", e))?.to_string())
+    }
+
+    /// The new provider's sidecar holds the moved plans: from here they are this phone's plans. True when anything
+    /// changed.
+    pub fn subs_seller_move_keep(&self, new_node: &str) -> Result<bool, JsValue> {
+        let (root_key, storage) = self.subs_handles()?;
+        let mut s = lij_core::subs_seller::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+        let changed = s.move_keep(&root_key.subs_seller_key(), new_node).map_err(|e| subs_err("PLAN", e))?;
+        if changed { lij_core::subs_seller::save(storage.as_ref(), &s).map_err(|e| subs_err("WALLET", e))?; }
+        Ok(changed)
+    }
+
+    /// The "moved" record of one plan, signed with the selling key: where it is served now and the node paid now.
+    pub fn subs_seller_moved_record(&self, plan_id: &str, server: &str, node: &str) -> Result<String, JsValue> {
+        let (root_key, _storage) = self.subs_handles()?;
+        Ok(lij_core::subscriptions::sign_moved(&root_key.subs_seller_key(), plan_id, server, &node.to_ascii_lowercase(), lij_core::tier2_wallet::now_ms() / 1000).map_err(|e| subs_err("PLAN", e))?.to_string())
+    }
+
+    /// The "closed" record of one plan, signed with the selling key: the seller ended it.
+    pub fn subs_seller_closed_record(&self, plan_id: &str) -> Result<String, JsValue> {
+        let (root_key, _storage) = self.subs_handles()?;
+        Ok(lij_core::subscriptions::sign_closed(&root_key.subs_seller_key(), plan_id, lij_core::tier2_wallet::now_ms() / 1000).map_err(|e| subs_err("PLAN", e))?.to_string())
+    }
+
+    /// The Nostr event that carries a record of this seller's plan, written and signed by the selling key.
+    pub fn subs_seller_notice_event(&self, plan_id: &str, record_json: &str) -> Result<String, JsValue> {
+        let (root_key, _storage) = self.subs_handles()?;
+        let record: serde_json::Value = serde_json::from_str(record_json).map_err(|e| subs_err("WALLET", format!("the record does not read: {e}")))?;
+        lij_core::subscriptions::notice_event(&root_key.subs_seller_key(), plan_id, &record, lij_core::tier2_wallet::now_ms() / 1000).map_err(|e| subs_err("WALLET", e))
+    }
+
+    /// A SUBSCRIBER'S WALLET FOLLOWS A "MOVED" RECORD, step 1: the record is checked against the plan key, and the
+    /// sync request for the NEW server is signed. → {url, body, server, node}. Nothing is changed.
+    pub fn subs_moved_begin(&self, sub_key: &str, record_json: &str) -> Result<String, JsValue> {
+        let (root_key, storage) = self.subs_handles()?;
+        let s = lij_core::subscriptions::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+        let r = s.find(sub_key).ok_or_else(|| subs_err("WALLET", "no such subscription"))?;
+        let rec = lij_core::subscriptions::read_moved(record_json, &r.plan.plan_id, &r.plan.plan_key).map_err(|e| subs_err("MOVED", e))?;
+        if r.moved.last().map(|m| rec.ts <= m.ts).unwrap_or(false) { return Err(subs_err("MOVED", "this wallet followed a newer moved record already")); }
+        let sk = root_key.subs_key(&subs_plan_key_bytes(&r.plan.plan_key)?, &r.plan.plan_id, r.c);
+        let body = lij_core::subscriptions::sync_body(&sk, &r.plan.plan_id, lij_core::tier2_wallet::now_ms() / 1000).map_err(|e| subs_err("WALLET", e))?;
+        Ok(serde_json::json!({ "url": format!("{}/sync", rec.server), "body": body, "server": rec.server, "node": rec.node }).to_string())
+    }
+
+    /// Step 2: the new server's sync answer. The plan's server and terms are replaced only when every check of
+    /// `take_moved` holds; anything else leaves the record as it was. Answers the card.
+    pub fn subs_moved_done(&self, sub_key: &str, record_json: &str, answer_json: &str) -> Result<String, JsValue> {
+        let (_root_key, storage) = self.subs_handles()?;
+        let v = lij_core::subscriptions::read_answer(answer_json).map_err(|e| subs_err(&e.code, e.reason))?;
+        let now = lij_core::tier2_wallet::now_ms() / 1000;
+        let mut s = lij_core::subscriptions::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+        let (rec, view, later) = {
+            let r = s.find(sub_key).ok_or_else(|| subs_err("WALLET", "no such subscription"))?;
+            (lij_core::subscriptions::read_moved(record_json, &r.plan.plan_id, &r.plan.plan_key).map_err(|e| subs_err("MOVED", e))?,
+             lij_core::subscriptions::read_sync(&r.plan.plan_key, &v).map_err(|e| subs_err("BAD_ANSWER", e))?,
+             lij_core::subscriptions::read_later(&r.plan.plan_key, &v).map_err(|e| subs_err("BAD_ANSWER", e))?)
+        };
+        s.take_moved(sub_key, &rec, &view, later.as_ref(), now).map_err(|e| subs_err("MOVED", e))?;
+        lij_core::subscriptions::save(storage.as_ref(), &s).map_err(|e| subs_err("WALLET", e))?;
+        Ok(s.find(sub_key).map(|r| r.card(now)).unwrap_or(serde_json::Value::Null).to_string())
+    }
+
+    /// A "closed" record of the plan key, found when the plan server does not answer: the subscription has ended.
+    pub fn subs_closed_take(&self, sub_key: &str, record_json: &str) -> Result<String, JsValue> {
+        let ts = {
+            let (_k, storage) = self.subs_handles()?;
+            let s = lij_core::subscriptions::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+            let r = s.find(sub_key).ok_or_else(|| subs_err("WALLET", "no such subscription"))?;
+            lij_core::subscriptions::read_closed(record_json, &r.plan.plan_id, &r.plan.plan_key).map_err(|e| subs_err("MOVED", e))?
+        };
+        self.subs_edit(sub_key, |s, now| s.take_closed(sub_key, ts, now))
+    }
+
+    /// What this subscription's wallet asks a Nostr relay for when its plan server does not answer.
+    pub fn subs_notice_filter(&self, sub_key: &str) -> Result<String, JsValue> {
+        let (_k, storage) = self.subs_handles()?;
+        let s = lij_core::subscriptions::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+        let r = s.find(sub_key).ok_or_else(|| subs_err("WALLET", "no such subscription"))?;
+        Ok(lij_core::subscriptions::notice_filter(&r.plan.plan_id, &r.plan.plan_key).to_string())
+    }
+
+    /// An event a relay answered with, checked: it must be the plan key's own event for this plan. → the record it
+    /// carries, as text (a moved record goes to subs_moved_begin, a closed one to subs_closed_take).
+    pub fn subs_notice_read(&self, sub_key: &str, event_json: &str) -> Result<String, JsValue> {
+        let (_k, storage) = self.subs_handles()?;
+        let s = lij_core::subscriptions::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+        let r = s.find(sub_key).ok_or_else(|| subs_err("WALLET", "no such subscription"))?;
+        lij_core::subscriptions::read_notice(event_json, &r.plan.plan_id, &r.plan.plan_key).map_err(|e| subs_err("MOVED", e))
+    }
+
+    /// The seller ended this subscription and owes a refund: the address it is to be paid to, signed like any end.
+    /// `refund_to` is JSON {"lnaddr":…} | {"pr":…} | {"addr":…}. → {url, body}; kept and repeated by subs_end_again
+    /// until the merchant answers (subs_end_done).
+    pub fn subs_refund_address_body(&self, sub_key: &str, refund_to: &str) -> Result<String, JsValue> {
+        let (root_key, storage) = self.subs_handles()?;
+        let now = lij_core::tier2_wallet::now_ms() / 1000;
+        let mut s = lij_core::subscriptions::load(storage.as_ref()).map_err(|e| subs_err("WALLET", e))?;
+        let rt: lij_core::subscriptions::RefundTo = serde_json::from_str(refund_to).map_err(|e| subs_err("WALLET", format!("the refund address does not read: {e}")))?;
+        let (url, body) = {
+            let r = s.find(sub_key).ok_or_else(|| subs_err("WALLET", "no such subscription"))?;
+            let sk = root_key.subs_key(&subs_plan_key_bytes(&r.plan.plan_key)?, &r.plan.plan_id, r.c);
+            (format!("{}/end", r.plan.server), lij_core::subscriptions::end_body(&sk, &r.plan.plan_id, "now", Some(&rt), now).map_err(|e| subs_err("WALLET", e))?)
+        };
+        s.refund_address_after_end(sub_key, rt, now).map_err(|e| subs_err("WALLET", e))?;
+        lij_core::subscriptions::save(storage.as_ref(), &s).map_err(|e| subs_err("WALLET", e))?;
+        Ok(serde_json::json!({ "url": url, "body": body }).to_string())
     }
 
     /// v166 (#29-4b): raw pending list for the bump UI (storage-only).
@@ -6786,6 +6913,26 @@ impl LijWalletHandle {
     pub fn move_close_abandon(&self, why: &str) -> Result<String, JsValue> {
         let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
         wallet.node().move_close_abandon(why).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// v416 (F2): the old channels of moves that stopped after their close was asked for, closed on this phone
+    /// without publishing — `[]` when none, else `[{"channel_id","provider","funding_txo","sats","why",
+    /// "stopped_unix","asked_unix","ask_failed","published_unix","spent_by","confirmed","publish_from_unix",
+    /// "wait_secs","now_unix"}]`. `publish_from_unix`: when this wallet publishes its own transaction if nobody has
+    /// closed the channel before (null once a transaction that closes it is seen).
+    #[wasm_bindgen]
+    pub fn move_stops_json(&self) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        Ok(wallet.node().move_stops_json())
+    }
+
+    /// v416 (F2): the page's word after it asked the old provider to close one channel (`funding_txo`): `ok` — the
+    /// provider took the request, the wallet waits `wait_secs` from now; not `ok` — the wallet publishes its own
+    /// transaction at its next look. Answers the stops.
+    #[wasm_bindgen]
+    pub fn move_stop_asked(&self, channel_id_hex: &str, ok: bool) -> Result<String, JsValue> {
+        let wallet = match self.inner.try_lock() { Ok(w) => w, Err(_) => return Err(JsValue::from_str("WALLET_BUSY")) };
+        wallet.node().move_stop_asked(channel_id_hex, ok).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Force close a channel. Destructive — UI must confirm first.

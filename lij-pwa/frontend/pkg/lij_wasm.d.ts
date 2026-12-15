@@ -780,6 +780,20 @@ export class LijWalletHandle {
      */
     move_json(): string;
     /**
+     * v416 (F2): the page's word after it asked the old provider to close one channel (`funding_txo`): `ok` — the
+     * provider took the request, the wallet waits `wait_secs` from now; not `ok` — the wallet publishes its own
+     * transaction at its next look. Answers the stops.
+     */
+    move_stop_asked(channel_id_hex: string, ok: boolean): string;
+    /**
+     * v416 (F2): the old channels of moves that stopped after their close was asked for, closed on this phone
+     * without publishing — `[]` when none, else `[{"channel_id","provider","funding_txo","sats","why",
+     * "stopped_unix","asked_unix","ask_failed","published_unix","spent_by","confirmed","publish_from_unix",
+     * "wait_secs","now_unix"}]`. `publish_from_unix`: when this wallet publishes its own transaction if nobody has
+     * closed the channel before (null once a transaction that closes it is seen).
+     */
+    move_stops_json(): string;
+    /**
      * v394: end the move's record — the move is done, or it was given up. Safe when none is stored. (The engine
      * clears it by itself when that provider becomes the provider in use, and stops honouring it after a day.)
      */
@@ -1409,6 +1423,10 @@ export class LijWalletHandle {
      */
     subs_agree_done(code: string, plan_json: string, c: number, answer_json: string): string;
     /**
+     * A "closed" record of the plan key, found when the plan server does not answer: the subscription has ended.
+     */
+    subs_closed_take(sub_key: string, record_json: string): string;
+    /**
      * A scanned or pasted code. {"kind":"plan","url","host","signup"} for `lijoxsubs://…`;
      * {"kind":"signin","host","path","k1","plan_id"} for `lijoxsubs-auth://…`.
      */
@@ -1463,6 +1481,25 @@ export class LijWalletHandle {
      */
     subs_list(): string;
     /**
+     * A SUBSCRIBER'S WALLET FOLLOWS A "MOVED" RECORD, step 1: the record is checked against the plan key, and the
+     * sync request for the NEW server is signed. → {url, body, server, node}. Nothing is changed.
+     */
+    subs_moved_begin(sub_key: string, record_json: string): string;
+    /**
+     * Step 2: the new server's sync answer. The plan's server and terms are replaced only when every check of
+     * `take_moved` holds; anything else leaves the record as it was. Answers the card.
+     */
+    subs_moved_done(sub_key: string, record_json: string, answer_json: string): string;
+    /**
+     * What this subscription's wallet asks a Nostr relay for when its plan server does not answer.
+     */
+    subs_notice_filter(sub_key: string): string;
+    /**
+     * An event a relay answered with, checked: it must be the plan key's own event for this plan. → the record it
+     * carries, as text (a moved record goes to subs_moved_begin, a closed one to subs_closed_take).
+     */
+    subs_notice_read(sub_key: string, event_json: string): string;
+    /**
      * The wallet user tapped Pay on Review. The answer is checked AGAIN (never a page's copy of a check), and the
      * payment number is recorded as on its way — refused when that number is paid or on its way already, and while
      * the subscription waits for its sync after a restore. Answers {pr, payment_hash, amount_msat, n}: the page
@@ -1483,6 +1520,17 @@ export class LijWalletHandle {
      */
     subs_plan_review(code: string, plan_json: string): string;
     /**
+     * The seller ended this subscription and owes a refund: the address it is to be paid to, signed like any end.
+     * `refund_to` is JSON {"lnaddr":…} | {"pr":…} | {"addr":…}. → {url, body}; kept and repeated by subs_end_again
+     * until the merchant answers (subs_end_done).
+     */
+    subs_refund_address_body(sub_key: string, refund_to: string): string;
+    /**
+     * The subscribers of one plan as carried entries, each signed with the selling key ({entries, refused}).
+     * `state_json` is the OLD sidecar's `state` answer, or "" to use this phone's own records.
+     */
+    subs_seller_carried(plan_id: string, state_json: string): string;
+    /**
      * A subscriber's end, checked before the seller is shown a refund to pay: {when, refund_to}. The end must carry
      * the subscription key's own signature — the sidecar's word alone moves no money.
      */
@@ -1492,10 +1540,32 @@ export class LijWalletHandle {
      */
     subs_seller_close_plan(plan_id: string, closed: boolean): void;
     /**
+     * The "closed" record of one plan, signed with the selling key: the seller ended it.
+     */
+    subs_seller_closed_record(plan_id: string): string;
+    /**
      * The seller's side as the page shows it: {on, plan_key, next_index, plans:[{plan_id, closed, versions:[{terms,
      * terms_sig, terms_digest, made_at}]}], subscribers, waiting, received}.
      */
     subs_seller_info(): string;
+    /**
+     * The `move-in` request for the NEW provider's sidecar: every version of every plan signed again for
+     * `new_node`, with its dates. Nothing is kept on this phone by this call.
+     */
+    subs_seller_move_in(new_node: string): string;
+    /**
+     * The new provider's sidecar holds the moved plans: from here they are this phone's plans. True when anything
+     * changed.
+     */
+    subs_seller_move_keep(new_node: string): boolean;
+    /**
+     * The "moved" record of one plan, signed with the selling key: where it is served now and the node paid now.
+     */
+    subs_seller_moved_record(plan_id: string, server: string, node: string): string;
+    /**
+     * The Nostr event that carries a record of this seller's plan, written and signed by the selling key.
+     */
+    subs_seller_notice_event(plan_id: string, record_json: string): string;
     /**
      * `count` new selling hashes for the provider, each signed with the selling key: JSON [{hash, secret, expires,
      * index, sig}]. The page registers them under the wallet's selling name (lnurlp_auth, action lnurl-register).
@@ -2094,6 +2164,8 @@ export interface InitOutput {
     readonly lijwallethandle_move_close_own_fee: (a: number, b: number) => number;
     readonly lijwallethandle_move_close_release: (a: number) => [number, number, number, number];
     readonly lijwallethandle_move_json: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_move_stop_asked: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly lijwallethandle_move_stops_json: (a: number) => [number, number, number, number];
     readonly lijwallethandle_move_target_clear: (a: number) => [number, number];
     readonly lijwallethandle_move_target_set: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly lijwallethandle_next_receive_address: (a: number, b: number) => [number, number, number, number];
@@ -2194,6 +2266,7 @@ export interface InitOutput {
     readonly lijwallethandle_subs_adopt_terms: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_agree_body: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly lijwallethandle_subs_agree_done: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_closed_take: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_code: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_subs_end_again: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_subs_end_body: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
@@ -2205,12 +2278,23 @@ export interface InitOutput {
     readonly lijwallethandle_subs_invoice_check: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_invoice_url: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_subs_list: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_moved_begin: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_moved_done: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_notice_filter: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_notice_read: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_pay_begin: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_pay_failed: (a: number, b: number, c: number) => [number, number, number];
     readonly lijwallethandle_subs_plan_review: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_refund_address_body: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_seller_carried: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_seller_check_end: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_seller_close_plan: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly lijwallethandle_subs_seller_closed_record: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_subs_seller_info: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_seller_move_in: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_seller_move_keep: (a: number, b: number, c: number) => [number, number, number];
+    readonly lijwallethandle_subs_seller_moved_record: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_seller_notice_event: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_seller_prepare_hashes: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_subs_seller_set_on: (a: number, b: number) => [number, number];
     readonly lijwallethandle_subs_seller_sign_plan: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
@@ -2280,8 +2364,8 @@ export interface InitOutput {
     readonly wasm_bindgen__convert__closures_____invoke__h4e6bce1ec0492195: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_324: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_325: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_338: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

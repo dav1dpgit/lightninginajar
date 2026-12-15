@@ -1,0 +1,136 @@
+{
+  "carried": {
+    "entries": [
+      {
+        "entry": "{\"accepted\":[],\"agree\":{\"plan_id\":\"bread\",\"sig\":\"e4e62cf8a6f0e5bbcfe8a85379209e7fb270f0cf41d331040d8728357e807463d5f957e5bd919436749cb1da48edf89ebba0743533b34ed62f76ca07587cbf4a\",\"sub_key\":\"4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa\",\"terms_digest\":\"f4039489d019c23eddd81b3ba16de6f95f19a56c9b883a7dac90d24f4c93ebab\",\"terms_version\":1,\"ts\":1790000000,\"v\":1},\"ended\":false,\"first_due\":1790000000,\"paid\":[{\"amount_msat\":5000000,\"at\":1790000005,\"hash\":\"abababababababababababababababababababababababababababababababab\",\"n\":1}],\"receipt\":\"0b3ba444667705d5eac283c28d584b5ab42363561377fc2ceb45bbe2aa2f57f1dc0529afea94ab5f4115964464fedb1caa4b86bc2bc827425e08ef62ce4bfd52\"}",
+        "sig": "ccdcefd70521f45df007d1520df77cf5626855061934d70ec0dda427b89f77c74f86d17f8a26a0e87dc1db03c599b27813bfdb79e10a3a15f319c67a5ad3a812"
+      },
+      {
+        "entry": "{\"accepted\":[],\"agree\":{\"plan_id\":\"bread\",\"sig\":\"7ac0beb945d975ddba11815f3da49f02efdbc0546e0ba1d5f529a17a9493c264b466374bbc5a65ceba1a2bc557dd39d8b017f2b92c1919724c590c8b56132e7e\",\"sub_key\":\"6360e856310ce5d294e8be33fc807077dc56ac80d95d9cd4ddbd21325eff73f7\",\"terms_digest\":\"f4039489d019c23eddd81b3ba16de6f95f19a56c9b883a7dac90d24f4c93ebab\",\"terms_version\":1,\"ts\":1790000000,\"v\":1},\"ended\":false,\"first_due\":1790000000,\"paid\":[],\"receipt\":\"cad804c1318f78084a168782fcb71e29cf9cef960b8e6223f6f89e8df15d9e894b41d8847c6c602e236a9949ee394c45d2fb86dfb068a026af8ef4b4204c042c\"}",
+        "sig": "29cc2faf5cfe1526ae8d78916366ea66b20f63f59cbf90689cc890d9760a778d874f8ce8edc488892250919c581b91b794821f49fcd4125b539caf8a859612df"
+      }
+    ],
+    "refused": []
+  },
+  "closed": {
+    "plan_id": "bread",
+    "plan_key": "6930f46dd0b16d866d59d1054aa63298b357499cd1862ef16f3f55f1cafceb82",
+    "sig": "69dc493085c76c34eaa3504aff9a9d2185d248fe41cc47ef37a9fa5405a3546ed6464b82d035d378776f975f75f290bcb53fbe7611a87c3b9baa3078cc27cb26",
+    "tag": "lijoxSubsClosed",
+    "ts": 1790000600,
+    "v": 1
+  },
+  "first_due": 1790000000,
+  "from_node": "0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+  "move_in": {
+    "do": "move-in",
+    "from_nodes": [
+      "0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c"
+    ],
+    "plan_key": "6930f46dd0b16d866d59d1054aa63298b357499cd1862ef16f3f55f1cafceb82",
+    "plans": [
+      {
+        "closed": false,
+        "plan_id": "bread",
+        "versions": [
+          {
+            "made_at": 1790000000,
+            "notice_given": 0,
+            "starts": 0,
+            "terms": {
+              "change_notice_days": 14,
+              "ending": {
+                "refund": "none"
+              },
+              "every": {
+                "count": 1,
+                "unit": "week"
+              },
+              "first_payment": {
+                "rule": "on_agree"
+              },
+              "grace_days": 3,
+              "lightning": {
+                "nodes": [
+                  "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                ]
+              },
+              "merchant_name": "Mika",
+              "pay_by": [
+                "lightning"
+              ],
+              "payments": null,
+              "plan_name": "Bread box",
+              "price": {
+                "by_payment": [
+                  {
+                    "amount": "5000",
+                    "from": 1
+                  }
+                ],
+                "unit": "sat"
+              },
+              "price_kept_through": 4,
+              "terms_version": 1
+            },
+            "terms_sig": "a2bd2a6b59154882acb8a357e1758f5bab748e0a6003722179bb1a41cf5f0104ee478df54fbaadb29acb52eb0d2ffdc4d5f324a321e1ce14acad97535d6bdad4"
+          },
+          {
+            "made_at": 1790000100,
+            "notice_given": 1790000100,
+            "starts": 1791209700,
+            "terms": {
+              "change_notice_days": 14,
+              "ending": {
+                "refund": "none"
+              },
+              "every": {
+                "count": 1,
+                "unit": "week"
+              },
+              "first_payment": {
+                "rule": "on_agree"
+              },
+              "grace_days": 5,
+              "lightning": {
+                "nodes": [
+                  "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                ]
+              },
+              "merchant_name": "Mika",
+              "pay_by": [
+                "lightning"
+              ],
+              "payments": null,
+              "plan_name": "Bread box",
+              "price": {
+                "by_payment": [
+                  {
+                    "amount": "5000",
+                    "from": 1
+                  }
+                ],
+                "unit": "sat"
+              },
+              "price_kept_through": 4,
+              "terms_version": 2
+            },
+            "terms_sig": "1617ec900bc3e10511eafe40073843ba6d41fe8240f7d64e98c70831e066b4592faa72ba2370a3bfccaca1d22075cbd692c9b82d3069b340908fe5cd7f1d6c2d"
+          }
+        ]
+      }
+    ]
+  },
+  "moved": {
+    "node": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    "plan_id": "bread",
+    "plan_key": "6930f46dd0b16d866d59d1054aa63298b357499cd1862ef16f3f55f1cafceb82",
+    "server": "https://b.example/subs/s/0123456789abcdef/bread",
+    "sig": "c9f6cb52f047e5c8590fa3af2c3cc8bc44cc25505e6e31f988aa2f8b8773627dcf2bebcdfb47ea1e8a8a512314b0b1dc8d981e080ae1ea15805e638b4bbe4bfd",
+    "tag": "lijoxSubsMoved",
+    "ts": 1790000500,
+    "v": 1
+  },
+  "node": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+  "plan_key": "6930f46dd0b16d866d59d1054aa63298b357499cd1862ef16f3f55f1cafceb82"
+}

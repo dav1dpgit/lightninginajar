@@ -121,6 +121,12 @@ pub struct MoveClose {
     pub began_unix: u64,
     #[serde(default)]
     pub held_unix: Option<u64>,
+    /// v416 (F2): this move's own request for the old channel's close, paying the new channel's funding script, was
+    /// taken by the library (step 2 returned Ok). Only then is the old channel one that can no longer close
+    /// cooperatively; a channel that is shutting down for another reason (a close its provider began, to an address of
+    /// the 12 words) is not this move's to end.
+    #[serde(default)]
+    pub close_asked: bool,
 }
 
 impl MoveClose {
@@ -219,6 +225,163 @@ pub fn status_json(r: Option<&MoveClose>, now_unix: u64) -> String {
             "hold_deadline_secs": HOLD_DEADLINE_SECS,
         }).to_string(),
     }
+}
+
+// ── v416 (F2): A MOVE THAT STOPPED AFTER THE OLD CHANNEL'S CLOSE WAS ASKED FOR ─────────────────────────────────────────
+//
+// (S78 Mon 2026-12-14 — docs/design/balance-transfer/balance-transfer-r6.md, F2; DP 2026-12-12 "Agreed, as the fallback
+// for a stop between close asked and signed"; 12-14 18:35 "Do all of the LSP switch and channel close fixes in one
+// go, F1 through F7", 20:02 "carry on to the end".)
+//
+// Once the old channel's close is asked for, paying the new channel's funding script, that channel can only end in
+// two ways: the move's own transaction, or a close by force. When the move stops before the release, the first is
+// over (the rule forgets the move and never signs for that script). Until v415 the library then closed the channel by
+// force itself after two of its timer ticks, with THIS WALLET's transaction: the wallet's money waits the channel's
+// delay (a day to two weeks). The provider's transaction pays the wallet at once, to an address of the 12 words.
+//
+// So from v416: the engine closes the old channel on this phone WITHOUT PUBLISHING (the wallet keeps its signed
+// transaction and its watch of the channel), writes the record below, and the page asks the old provider to close
+// that one channel. The wallet publishes its own transaction only when the provider has not closed in the set time.
+// Nothing here applies to a released move (its closing transaction may exist).
+
+/// The storage key of the list of stops.
+pub const KEY_MOVE_STOPS: &str = "lij_move_stops_v1";
+/// How long the old provider has to close the channel after it was asked, before the wallet publishes its own
+/// transaction.
+pub const STOP_WAIT_SECS: u64 = 600;
+/// A stop the page never asked the provider about (the phone was put away): in each session the page gets this long
+/// to ask before the engine acts on it.
+pub const STOP_ASK_ROOM_SECS: u64 = 120;
+/// A stop whose close is in a block is kept this long for the page, then put away.
+pub const STOP_KEEP_SECS: u64 = 14 * 24 * 3600;
+
+/// One old channel closed on this phone without publishing, after its move stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveStop {
+    /// The old channel (hex) and its provider (pubkey, hex).
+    pub channel_id: String,
+    pub provider: String,
+    /// The channel's funding output, `<txid>:<index>`: what the provider is asked to close, and what is watched.
+    pub funding_txo: String,
+    /// This wallet's side of the channel when it stopped, in whole sats.
+    pub sats: u64,
+    /// Why the move stopped (the move's own words).
+    pub why: String,
+    pub stopped_unix: u64,
+    /// The page asked the old provider to close the channel, and the provider took the request.
+    #[serde(default)]
+    pub asked_unix: Option<u64>,
+    /// The page asked and the provider did not take the request (an older adapter, a refusal, no answer).
+    #[serde(default)]
+    pub ask_failed: bool,
+    /// The wallet published its own transaction (the last time it did).
+    #[serde(default)]
+    pub published_unix: Option<u64>,
+    /// The transaction that spent the funding output, once one is seen; and whether it is in a block.
+    #[serde(default)]
+    pub spent_by: Option<String>,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub confirmed_unix: Option<u64>,
+}
+
+/// What the wallet does about a stop at one look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopStep {
+    /// Nothing: the provider still has time, or a transaction that closes the channel is already seen.
+    Wait,
+    /// The wallet publishes its own transaction now.
+    Publish,
+}
+
+impl MoveStop {
+    /// The moment from which the wallet publishes its own transaction, while nobody has closed the channel.
+    /// `session_began_unix`: when this session's watch of the stops began. `chain_read`: whether the look could read
+    /// the chain at all (when it could not, a transaction of the provider's may be there unseen: one more wait).
+    pub fn publish_from(&self, session_began_unix: u64, chain_read: bool) -> u64 {
+        let blind = if chain_read { 0 } else { STOP_WAIT_SECS };
+        if let Some(p) = self.published_unix {
+            // published, and still nothing spends the funding output: once more after the same wait
+            return p.saturating_add(STOP_WAIT_SECS);
+        }
+        if self.ask_failed {
+            // the provider will not close it: nothing to wait for
+            return self.stopped_unix;
+        }
+        match self.asked_unix {
+            Some(a) => a.saturating_add(STOP_WAIT_SECS).saturating_add(blind),
+            // nobody asked yet: the wait from the stop, and never before the page had its room to ask in this session
+            None => self.stopped_unix.saturating_add(STOP_WAIT_SECS).max(session_began_unix.saturating_add(STOP_ASK_ROOM_SECS)).saturating_add(blind),
+        }
+    }
+    /// One look. `spent`: a transaction that spends the funding output is seen (in the mempool or in a block).
+    pub fn step(&self, now_unix: u64, session_began_unix: u64, chain_read: bool, spent: bool) -> StopStep {
+        if self.confirmed || spent { return StopStep::Wait; }
+        if now_unix >= self.publish_from(session_began_unix, chain_read) { StopStep::Publish } else { StopStep::Wait }
+    }
+    /// Put away: its close has been in a block for `STOP_KEEP_SECS`.
+    pub fn is_over(&self, now_unix: u64) -> bool {
+        self.confirmed && now_unix.saturating_sub(self.confirmed_unix.unwrap_or(self.stopped_unix)) >= STOP_KEEP_SECS
+    }
+}
+
+pub fn load_stops(storage: &dyn LijStorage) -> Vec<MoveStop> {
+    match storage.get(KEY_MOVE_STOPS) {
+        Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn save_stops(storage: &dyn LijStorage, stops: &[MoveStop]) -> LijResult<()> {
+    if stops.is_empty() { return storage.delete(KEY_MOVE_STOPS); }
+    let json = serde_json::to_vec(stops).map_err(|e| LijError::Storage(format!("move-stop list serialize: {e}")))?;
+    storage.set(KEY_MOVE_STOPS, &json)
+}
+
+/// Add a stop (one record for a channel; a second stop of the same channel changes nothing).
+pub fn add_stop(storage: &dyn LijStorage, stop: MoveStop) -> LijResult<bool> {
+    let mut list = load_stops(storage);
+    if list.iter().any(|s| s.channel_id.eq_ignore_ascii_case(&stop.channel_id)) { return Ok(false); }
+    list.push(stop);
+    save_stops(storage, &list)?;
+    Ok(true)
+}
+
+/// The page's word after it asked the old provider: taken (`ok`) or not. Answers whether a record was changed.
+/// A word for a channel that has no record, or whose close is already seen, changes nothing; "taken" is never
+/// written over a publication, and "not taken" never over "taken" (a later try that fails does not undo an ask the
+/// provider took).
+pub fn note_asked(storage: &dyn LijStorage, channel_id_hex: &str, ok: bool, now_unix: u64) -> LijResult<bool> {
+    let mut list = load_stops(storage);
+    let Some(s) = list.iter_mut().find(|s| s.channel_id.eq_ignore_ascii_case(channel_id_hex)) else { return Ok(false) };
+    if s.confirmed || s.spent_by.is_some() { return Ok(false); }
+    let changed = if ok {
+        if s.asked_unix.is_some() { false } else { s.asked_unix = Some(now_unix); s.ask_failed = false; true }
+    } else if s.asked_unix.is_some() || s.ask_failed { false } else { s.ask_failed = true; true };
+    if changed { save_stops(storage, &list)?; }
+    Ok(changed)
+}
+
+/// The stops for the page: `[]` when none.
+pub fn stops_json(stops: &[MoveStop], now_unix: u64, session_began_unix: u64) -> String {
+    serde_json::Value::Array(stops.iter().map(|s| serde_json::json!({
+        "channel_id": s.channel_id,
+        "provider": s.provider,
+        "funding_txo": s.funding_txo,
+        "sats": s.sats,
+        "why": s.why,
+        "stopped_unix": s.stopped_unix,
+        "asked_unix": s.asked_unix,
+        "ask_failed": s.ask_failed,
+        "published_unix": s.published_unix,
+        "spent_by": s.spent_by,
+        "confirmed": s.confirmed,
+        // when the wallet publishes its own transaction, if nobody closes the channel before (null once one is seen)
+        "publish_from_unix": if s.confirmed || s.spent_by.is_some() { None } else { Some(s.publish_from(session_began_unix, true)) },
+        "wait_secs": STOP_WAIT_SECS,
+        "now_unix": now_unix,
+    })).collect()).to_string()
 }
 
 // ── THE RULE AT THE SIGNATURE ────────────────────────────────────────────────────────────────────────────────────
@@ -366,7 +529,7 @@ mod tests {
     }
     fn rec() -> MoveClose {
         MoveClose { new_provider: lsp(), old_provider: "03".to_string() + &"cd".repeat(32), old_channel_id: "11".repeat(32), amount_sats: 40_000, nonce: 1,
-            new_channel_id: None, funding_script: None, promised_txid: None, promised_vout: None, closing_fee_sats: None, state: State::Opening, failed_why: None, began_unix: 1_000, held_unix: None }
+            new_channel_id: None, funding_script: None, promised_txid: None, promised_vout: None, closing_fee_sats: None, state: State::Opening, failed_why: None, began_unix: 1_000, held_unix: None, close_asked: false }
     }
 
     #[test]
@@ -512,5 +675,118 @@ mod tests {
         assert!(load(&s).is_none(), "the list is not the record");
         save_past(&s, &[]).unwrap();
         assert!(load_past(&s).is_empty());
+    }
+
+    fn stop() -> MoveStop {
+        MoveStop { channel_id: "c1".repeat(32), provider: format!("02{}", "ab".repeat(32)), funding_txo: format!("{}:1", "f0".repeat(32)), sats: 40_000,
+            why: "the new provider did not sign".into(), stopped_unix: 10_000, asked_unix: None, ask_failed: false, published_unix: None, spent_by: None, confirmed: false, confirmed_unix: None }
+    }
+
+    #[test]
+    fn v416_a_stopped_move_waits_for_the_provider_and_then_publishes() {
+        use StopStep::*;
+        assert_eq!((STOP_WAIT_SECS, STOP_ASK_ROOM_SECS), (600, 120));
+        // ASKED, and the provider took the request at 10 020: the wallet waits ten minutes from the ask, then publishes
+        let mut s = stop();
+        s.asked_unix = Some(10_020);
+        assert_eq!(s.publish_from(10_000, true), 10_620);
+        assert_eq!(s.step(10_021, 10_000, true, false), Wait);
+        assert_eq!(s.step(10_619, 10_000, true, false), Wait, "one second before the ten minutes: nothing is published");
+        assert_eq!(s.step(10_620, 10_000, true, false), Publish);
+        // … a transaction that spends the funding output is seen (the provider's, in the mempool): NEVER published, however late
+        assert_eq!(s.step(10_620, 10_000, true, true), Wait);
+        assert_eq!(s.step(99_999_999, 10_000, true, true), Wait);
+        // … the chain could not be read at the look: one more wait before the wallet publishes blind
+        assert_eq!(s.step(10_620, 10_000, false, false), Wait);
+        assert_eq!(s.step(11_219, 10_000, false, false), Wait);
+        assert_eq!(s.step(11_220, 10_000, false, false), Publish);
+        // THE PROVIDER DID NOT TAKE THE REQUEST (an older adapter, a refusal, no answer): nothing to wait for
+        let mut f = stop();
+        f.ask_failed = true;
+        assert_eq!(f.step(10_001, 10_000, true, false), Publish);
+        assert_eq!(f.step(10_001, 10_000, false, false), Publish, "the provider said no: the chain's answer is not waited for");
+        assert_eq!(f.step(10_001, 10_000, true, true), Wait, "… but a close that is seen is never published over");
+        // NOBODY ASKED (the phone was put away at the stop): ten minutes from the stop …
+        let n = stop();
+        assert_eq!(n.step(10_599, 10_000, true, false), Wait);
+        assert_eq!(n.step(10_600, 10_000, true, false), Publish);
+        // … and in a later session never before the page had its two minutes to ask
+        assert_eq!(n.publish_from(50_000, true), 50_120);
+        assert_eq!(n.step(50_001, 50_000, true, false), Wait, "a start hours later: the page asks first");
+        assert_eq!(n.step(50_119, 50_000, true, false), Wait);
+        assert_eq!(n.step(50_120, 50_000, true, false), Publish);
+        // … and when the page then asks, the ten minutes run from the ask
+        let mut late = stop();
+        late.asked_unix = Some(50_030);
+        assert_eq!(late.step(50_120, 50_000, true, false), Wait);
+        assert_eq!(late.step(50_630, 50_000, true, false), Publish);
+        // PUBLISHED, and still nothing spends the funding output: once more after the same wait, not before
+        let mut p = stop();
+        p.asked_unix = Some(10_020);
+        p.published_unix = Some(10_625);
+        assert_eq!(p.step(10_700, 10_000, true, false), Wait);
+        assert_eq!(p.step(11_224, 10_000, true, false), Wait);
+        assert_eq!(p.step(11_225, 10_000, true, false), Publish);
+        // a close in a block: nothing more, ever; put away after two weeks
+        let mut c = stop();
+        c.confirmed = true; c.confirmed_unix = Some(11_000); c.spent_by = Some("aa".repeat(32));
+        assert_eq!(c.step(99_999_999, 10_000, true, false), Wait);
+        assert!(!c.is_over(11_000 + STOP_KEEP_SECS - 1));
+        assert!(c.is_over(11_000 + STOP_KEEP_SECS));
+        assert!(!stop().is_over(99_999_999), "a stop whose close is not in a block is never put away");
+    }
+
+    #[test]
+    fn v416_the_list_of_stops_is_kept_and_the_pages_word_is_noted_once() {
+        let st = MemoryStorage::new();
+        assert!(load_stops(&st).is_empty());
+        assert_eq!(stops_json(&load_stops(&st), 0, 0), "[]");
+        assert!(add_stop(&st, stop()).unwrap());
+        assert!(!add_stop(&st, stop()).unwrap(), "one record for a channel");
+        let mut other = stop(); other.channel_id = "c2".repeat(32);
+        assert!(add_stop(&st, other).unwrap());
+        assert_eq!(load_stops(&st).len(), 2);
+        // a word for a channel with no record changes nothing
+        assert!(!note_asked(&st, &"ee".repeat(32), true, 10_050).unwrap());
+        // "not taken" first, then a try the provider takes: the ask stands and the failure is forgotten
+        assert!(note_asked(&st, &"c1".repeat(32), false, 10_010).unwrap());
+        assert!(load_stops(&st)[0].ask_failed);
+        assert!(!note_asked(&st, &"c1".repeat(32), false, 10_011).unwrap(), "said once");
+        assert!(note_asked(&st, &"C1".repeat(32), true, 10_050).unwrap(), "the channel id in either case");
+        let s = load_stops(&st)[0].clone();
+        assert_eq!((s.asked_unix, s.ask_failed), (Some(10_050), false));
+        // "taken" stands: a later word does not move the time, and a later failure does not undo it
+        assert!(!note_asked(&st, &"c1".repeat(32), true, 10_400).unwrap());
+        assert!(!note_asked(&st, &"c1".repeat(32), false, 10_401).unwrap());
+        assert_eq!(load_stops(&st)[0].asked_unix, Some(10_050));
+        // a close that is seen: the page's word changes nothing more
+        let mut list = load_stops(&st);
+        list[1].spent_by = Some("aa".repeat(32));
+        save_stops(&st, &list).unwrap();
+        assert!(!note_asked(&st, &"c2".repeat(32), false, 10_500).unwrap());
+        assert!(!load_stops(&st)[1].ask_failed);
+        // for the page
+        let j: serde_json::Value = serde_json::from_str(&stops_json(&load_stops(&st), 10_100, 10_000)).unwrap();
+        assert_eq!(j[0]["publish_from_unix"], 10_650);
+        assert_eq!(j[0]["funding_txo"], format!("{}:1", "f0".repeat(32)));
+        assert_eq!(j[0]["sats"], 40_000);
+        assert_eq!(j[0]["wait_secs"], 600);
+        assert!(j[1]["publish_from_unix"].is_null(), "a close that is seen: no publication is ahead");
+        // a record written before a field existed still reads
+        let mut old: serde_json::Value = serde_json::to_value(&stop()).unwrap();
+        for k in ["asked_unix", "ask_failed", "published_unix", "spent_by", "confirmed", "confirmed_unix"] { old.as_object_mut().unwrap().remove(k); }
+        let old: MoveStop = serde_json::from_value(old).unwrap();
+        assert_eq!(old, stop());
+        save_stops(&st, &[]).unwrap();
+        assert!(load_stops(&st).is_empty());
+        // the move's own record: "this move asked for the close" is kept, and a record from before v416 reads as not asked
+        let mut r = rec();
+        assert!(!r.close_asked);
+        r.close_asked = true;
+        save(&st, &r).unwrap();
+        assert!(load(&st).unwrap().close_asked);
+        let mut old: serde_json::Value = serde_json::to_value(&rec()).unwrap();
+        old.as_object_mut().unwrap().remove("close_asked");
+        assert!(!serde_json::from_value::<MoveClose>(old).unwrap().close_asked);
     }
 }

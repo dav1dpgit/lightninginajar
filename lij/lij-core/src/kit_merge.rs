@@ -29,6 +29,30 @@ pub fn decode_commitment_number(tx: &bitcoin::Transaction, factor: u64) -> Optio
     Some(((((sq & 0xff_ffff) << 24) | (lt & 0xff_ffff)) ^ factor) & 0xffff_ffff_ffff)
 }
 
+/// v416 (F5): the most funding outputs a kit's `never_funded` list carries.
+pub const NEVER_FUNDED_MAX: usize = 100;
+
+/// v416 (F5): a kit's own `never_funded` list — the funding outputs ("txid:vout") of channels a copy of this wallet
+/// dropped because their funding transaction never existed (JIT, Mix, a move between providers).
+fn never_of(kit: &Value) -> Vec<String> {
+    kit.get("never_funded").and_then(|n| n.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| x.to_lowercase()).collect()).unwrap_or_default()
+}
+
+/// v416 (F5): the lists of this copy's kit and of every held kit, joined: this copy's first, then the held kits'
+/// from the newest kit to the oldest, each funding output once, at most `NEVER_FUNDED_MAX`.
+pub fn never_funded_joined(own: &Value, held: &[HeldKit]) -> Vec<String> {
+    let mut kits: Vec<&HeldKit> = held.iter().collect();
+    kits.sort_by(|a, b| b.seq.cmp(&a.seq));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for o in never_of(own).into_iter().chain(kits.iter().flat_map(|k| never_of(&k.plain))) {
+        if out.len() >= NEVER_FUNDED_MAX { break; }
+        if seen.insert(o.clone()) { out.push(o); }
+    }
+    out
+}
+
 /// A held kit, opened: its envelope seq and its plaintext.
 pub struct HeldKit {
     pub seq: u64,
@@ -122,10 +146,12 @@ pub fn plan(own: &Value, held: &[HeldKit]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |o: String, out: &mut Vec<String>| { if !o.is_empty() && seen.insert(o.clone()) { out.push(o); } };
+    let never: HashSet<String> = never_funded_joined(own, held).into_iter().collect();   // v416 (F5): nothing is asked about a channel that never had a funding
     for k in held {
         for e in k.plain.get("channels").and_then(|c| c.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
             let f = s(e, "funding_txo");
             if f.is_empty() || owned.contains(&f) { continue; }
+            if never.contains(&f.to_lowercase()) { continue; }
             add(f, &mut out);
             if let Some(tl) = to_local_outpoint(e) { add(tl, &mut out); }
         }
@@ -170,6 +196,14 @@ pub fn merge(
     let mut kit = own.clone();
     let mut kept_newer: Vec<String> = Vec::new();
     let (mut carried, mut carried_coins, mut dropped) = (0u64, 0u64, 0u64);
+    // v416 (F5): the channels a copy of this wallet dropped as never funded. Their funding transaction never existed
+    // (the wallet's own record: it never signed it, or its coin went elsewhere), so the chain can never show such a
+    // channel as closed and until v415 a held kit's entry for one was carried into every kit for good. A channel ONLY
+    // A HELD KIT has whose funding is on the joined list is not carried. A channel this copy itself still holds is
+    // never touched by the list: this copy's own engine decides about its own channels.
+    let never_list = never_funded_joined(own, held);
+    let never: HashSet<String> = never_list.iter().cloned().collect();
+    let mut never_dropped = 0u64;
     let best = best_held(held, number_of);
     // channels
     let mut channels: Vec<Value> = kit.get("channels").and_then(|c| c.as_array()).cloned().unwrap_or_default();
@@ -194,6 +228,7 @@ pub fn merge(
     let mut extra: Vec<(String, Value)> = Vec::new();
     for (f, (h, seq)) in best.iter() {
         if owned.contains(f) { continue; }
+        if never.contains(&f.to_lowercase()) { never_dropped += 1; continue; }   // v416 (F5)
         if still_matters(h, chain) {
             let mut c = (*h).clone();
             if let Some(o) = c.as_object_mut() {
@@ -245,6 +280,9 @@ pub fn merge(
         for (leg, coins) in legs { o.insert(leg.into(), Value::Array(coins)); }
         o.insert("seq".into(), json!(seq));
         o.insert("made_at".into(), json!(now_ms));
+        // v416 (F5): the joined list rides in the merged kit, so every later copy and every keeper's next kit drops
+        // the same channels; a kit with no list anywhere stays without the field
+        if !never_list.is_empty() { o.insert("never_funded".into(), json!(never_list)); }
     }
     let report = json!({
         "held_opened": held.len(),
@@ -252,6 +290,7 @@ pub fn merge(
         "carried_coins": carried_coins,
         "kept_newer": kept_newer,
         "dropped": dropped,
+        "never_funded_dropped": never_dropped,
         "seq": seq,
     });
     (kit, report)
@@ -354,6 +393,56 @@ mod tests {
 
     /// v360 (S66, the in-flight payment collect): a channel entry's `htlcs` leg rides with the entry — this copy's own
     /// and a held kit's carried one — and the plain-cap trim never touches it (it drops carried coins only).
+    #[test]
+    fn v416_a_channel_that_was_never_funded_is_not_carried_and_the_list_rides_in_the_kit() {
+        let (fa, fb, fc, fd) = (format!("{}:0", tx('a')), format!("{}:1", tx('b')), format!("{}:0", tx('c')), format!("{}:0", tx('d')));
+        // a keeper's older kit holds three channels this copy does not: A (a real channel, its funding unspent), B (the
+        // new channel of a move that stopped — its funding never existed) and C (a pool channel another copy dropped)
+        let held = vec![
+            HeldKit { seq: 100, plain: json!({ "channels": [ch("A-real", &fa, Some(7), &tx('1'), Some(0)), ch("B-move", &fb, Some(0), &tx('2'), Some(0)), ch("C-pool", &fc, Some(0), &tx('3'), Some(0))] }) },
+            HeldKit { seq: 200, plain: json!({ "channels": [], "never_funded": [fc.to_uppercase()] }) },   // another copy's later kit names C
+        ];
+        let mut chain = HashMap::new();
+        chain.insert(fa.clone(), Fact::Unspent);
+        chain.insert(fb.clone(), Fact::Unspent);   // the chain can only ever say "unspent" of an output that does not exist
+        chain.insert(fc.clone(), Fact::Unspent);
+        // BEFORE this copy knows: B is carried (the defect: it stays in every kit), C is not — a held kit named it
+        let own = json!({ "channels": [] });
+        let (kit, report) = merge(&own, &held, &chain, &num, 5_000);
+        assert_eq!(ids(&kit), vec!["A-real".to_string(), "B-move".to_string()]);
+        assert_eq!((report["carried_channels"].as_u64(), report["never_funded_dropped"].as_u64()), (Some(2), Some(1)));
+        assert_eq!(kit["never_funded"], json!([fc.clone()]), "the held kit's list rides on, in lower case");
+        // THIS COPY dropped B as never funded: its own kit names it → B is not carried, A still is
+        let own = json!({ "channels": [], "never_funded": [fb.clone()] });
+        let (kit, report) = merge(&own, &held, &chain, &num, 5_000);
+        assert_eq!(ids(&kit), vec!["A-real".to_string()], "the real channel is carried; the two that never had a funding are not");
+        assert_eq!((report["carried_channels"].as_u64(), report["never_funded_dropped"].as_u64(), report["dropped"].as_u64()), (Some(1), Some(2), Some(0)));
+        assert_eq!(kit["never_funded"], json!([fb.clone(), fc.clone()]), "the lists are joined: this copy's first");
+        // the plan asks the chain nothing about them
+        let checks = plan(&own, &held);
+        assert!(checks.contains(&fa) && !checks.contains(&fb) && !checks.contains(&fc), "{checks:?}");
+        // A CHANNEL THIS COPY STILL HOLDS is never taken out by a list, its own or a held kit's
+        let own = json!({ "channels": [ch("D-own", &fd, Some(3), &tx('4'), Some(0))], "never_funded": [fb.clone()] });
+        let held2 = vec![HeldKit { seq: 300, plain: json!({ "channels": [], "never_funded": [fd.clone()] }) }];
+        let (kit, report) = merge(&own, &held2, &chain, &num, 5_000);
+        assert_eq!(ids(&kit), vec!["D-own".to_string()]);
+        assert_eq!(report["never_funded_dropped"].as_u64(), Some(0));
+        // no list anywhere: the kit has no such field, and the merge is as before v416
+        let (kit, report) = merge(&json!({ "channels": [] }), &held[..1], &chain, &num, 5_000);
+        assert!(kit.get("never_funded").is_none());
+        assert_eq!(ids(&kit).len(), 3);
+        assert_eq!(report["never_funded_dropped"].as_u64(), Some(0));
+        // the list is capped; this copy's entries come first, then the newest held kit's
+        let many: Vec<String> = (0..NEVER_FUNDED_MAX + 20).map(|i| format!("{:064x}:0", i)).collect();
+        let own = json!({ "channels": [], "never_funded": [fb.clone()] });
+        let big = vec![HeldKit { seq: 9, plain: json!({ "channels": [], "never_funded": many }) }];
+        let joined = never_funded_joined(&own, &big);
+        assert_eq!((joined.len(), joined[0].clone()), (NEVER_FUNDED_MAX, fb.clone()));
+        // a list that is not a list of strings is read as none
+        assert!(never_funded_joined(&json!({ "never_funded": "x" }), &[]).is_empty());
+        assert!(never_funded_joined(&json!({ "never_funded": [1, null, { "a": 1 }] }), &[]).is_empty());
+    }
+
     #[test]
     fn v360_the_in_flight_legs_ride_with_their_channel_entry_and_are_never_trimmed() {
         let leg = json!({ "kind": "return", "txid": tx('7'), "hex": "02000000", "amount_sats": 100000, "valid_from_block": 975123, "collect_after_blocks": 144, "collect_hex_normal": "0200", "collect_hex_high": "0201" });

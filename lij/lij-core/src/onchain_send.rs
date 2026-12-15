@@ -108,9 +108,29 @@ fn parse_dest(dest: &str, network: Network) -> LijResult<Dest> {
     Ok(Dest::Script(dest_addr.script_pubkey()))
 }
 
+/// v416 (item 15, DP 2026-12-14 21:52 "Fix four and keep the 1-sat minimum"): THE SMALLEST AMOUNT AN OUTPUT TO THIS
+/// DESTINATION MAY CARRY. Until v415 one figure, 294 sats, stood for every kind of address; it is the figure of a
+/// P2WPKH address (and of this wallet's own change) only. Bitcoin's nodes do not relay a transaction with an output
+/// under the minimum of that output's own kind: 294 sats to a P2WPKH address ("bc1q…", 42 letters), 330 to a taproot
+/// ("bc1p…") or P2WSH address, 540 to a P2SH address ("3…"), 546 to a legacy address ("1…") — the library's own rule
+/// (`Script::minimal_non_dust`, Bitcoin Core's GetDustThreshold at 3 sat/vB). A silent-payment address is paid with a
+/// taproot output.
+fn dest_min_sats(dest: &Dest) -> u64 {
+    match dest {
+        Dest::Script(s) => s.minimal_non_dust().to_sat(),
+        Dest::SilentPayment(_) => 330,
+    }
+}
+
+/// How many bytes a recipient's output is longer than the 31 the fee is reckoned with for every output
+/// (`estimate_fee_with`: 8 of amount, 1 of length, 22 of script — a P2WPKH output, which is also this wallet's change).
+/// v416 (DP 2026-12-14 22:07 "Yes"): until v415 an ordinary address counted 0 whatever its kind, so a send to a
+/// taproot or P2WSH address (a 34-byte script: 12 more) paid for 12 bytes it did not count — at the 1 sat/vB floor
+/// 110 sats for a transaction of 122 virtual bytes, 0.90 sat/vB, under the floor and under what many nodes relay; a
+/// legacy address (25: 3 more) and a P2SH address (23: 1 more) likewise. Now the output's own script is counted.
 fn dest_extra_vbytes(dest: &Dest) -> u64 {
     match dest {
-        Dest::Script(_) => 0,
+        Dest::Script(s) => (9 + s.len() as u64).saturating_sub(31),
         Dest::SilentPayment(_) => 12,
     }
 }
@@ -919,11 +939,19 @@ fn plan_send<'a>(
             let m = match e { LijError::Node(m) => m, other => other.to_string() };
             LijError::Node(format!("recipient {}: {m}", i + 1))
         } else { e })?;
+        // v416 (item 15): the minimum is this destination's own (dest_min_sats), and it is asked of ONE recipient too —
+        // until v415 it was asked only when there were several, so a send of, say, 200 sats to one address was built,
+        // signed and then refused by every node it was handed to
+        let min = dest_min_sats(&d);
         dests.push(d);
         match r.amount_sats {
             None if i + 1 != n_dest => return Err(LijError::Node("only the last recipient can take everything left (Max)".into())),
             Some(0) => return Err(LijError::Node(if n_dest > 1 { format!("recipient {}: the amount must be greater than zero", i + 1) } else { "amount must be greater than zero".into() })),
-            Some(a) if n_dest > 1 && a < DUST_THRESHOLD_SATS => return Err(LijError::Node(format!("recipient {}: {a} sats is below the {DUST_THRESHOLD_SATS}-sat minimum an output can carry", i + 1))),
+            Some(a) if a < min => return Err(LijError::Node(if n_dest > 1 {
+                format!("recipient {}: {a} sats is below the {min}-sat minimum an output to that address can carry", i + 1)
+            } else {
+                format!("{a} sats is below the {min}-sat minimum an output to that address can carry")
+            })),
             _ => {}
         }
     }
@@ -949,11 +977,18 @@ fn plan_send<'a>(
         let selected: Vec<&SpendableUtxo> = match chosen { Some(c) => c, None => spendable.iter().collect() };
         let total_in: u64 = selected.iter().map(|u| u.value_sats).sum();
         let fee_sats = estimate_fee_inputs(&selected, n_dest, extra_vb, fee_rate_sat_per_kw);
-        if total_in <= fixed + fee_sats + DUST_THRESHOLD_SATS {
-            return Err(LijError::Node(if n_dest == 1 {
-                format!("nothing left to send after the fee: {total_in} sats of coins, fee {fee_sats}")
-            } else {
-                format!("nothing left for the last recipient: the others take {fixed} sats and the fee {fee_sats} of {total_in}")
+        // v416 (item 15): what is left for the last recipient must reach that destination's own minimum. Until v415
+        // (a) a remainder of EXACTLY the minimum was refused (`<=`), and (b) a remainder under the minimum was refused
+        // with "nothing left to send after the fee" — untrue when, say, 290 sats of a 400-sat coin are left. Now exactly
+        // the minimum is sent, and the refusal says how much is left and what the minimum is.
+        let last_min = dest_min_sats(&dests[n_dest - 1]);
+        let left = total_in.saturating_sub(fixed).saturating_sub(fee_sats);
+        if left < last_min {
+            return Err(LijError::Node(match (left, n_dest) {
+                (0, 1) => format!("nothing left to send after the fee: {total_in} sats of coins, fee {fee_sats}"),
+                (0, _) => format!("nothing left for the last recipient: the others take {fixed} sats and the fee {fee_sats} of {total_in}"),
+                (_, 1) => format!("after the fee, {left} sats are left — below the {last_min}-sat minimum an output to that address can carry ({total_in} sats of coins, fee {fee_sats})"),
+                (_, _) => format!("after the others ({fixed} sats) and the fee ({fee_sats}), {left} sats of {total_in} are left for the last recipient — below the {last_min}-sat minimum an output to that address can carry"),
             }));
         }
         let mut amounts: Vec<u64> = recipients[..n_dest - 1].iter().filter_map(|r| r.amount_sats).collect();
@@ -1650,6 +1685,109 @@ mod coin_control_tests {
         assert!(err(vec![rcpt(BC1_EX, Some(179_700)), rcpt(SP_EX, None)]).contains("nothing left for the last recipient"));
         // one recipient keeps its old words
         assert_eq!(err(vec![rcpt(BC1_EX, Some(0))]), "Node error: amount must be greater than zero");
+    }
+
+    // ── v416 (item 15): the minimum an output carries ──
+    // the addresses are the examples of BIP-173 and BIP-350 and the two classic documentation addresses — no wallet's own
+    const P2WSH_EX: &str = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3";
+    const P2TR_EX: &str = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+    const P2PKH_EX: &str = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2";
+    const P2SH_EX: &str = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy";
+
+    #[test]
+    fn v416_the_minimum_is_the_destinations_own_and_one_recipient_is_asked_too() {
+        let min = |a: &str| dest_min_sats(&parse_dest(a, Network::Bitcoin).unwrap());
+        assert_eq!((min(BC1_EX), min(P2TR_EX), min(P2WSH_EX), min(P2SH_EX), min(P2PKH_EX), min(SP_EX)), (294, 330, 330, 540, 546, 330));
+        assert_eq!(min(BC1_EX), DUST_THRESHOLD_SATS, "this wallet's own change is a P2WPKH output: its rule (settle_change) keeps its figure");
+        let root = root305();
+        let view = view305();
+        let m = CoinMarks::default();
+        let send = |rs: Vec<Recipient>| build_send_tx(&root, Network::Bitcoin, &rs, 500, 7, &view, &[], &m, None);
+        let err = |rs: Vec<Recipient>| send(rs).err().map(|e| e.to_string()).unwrap_or_default();
+        // ONE recipient: under its minimum → refused in words (until v415 it was built, and no node relayed it)
+        assert_eq!(err(vec![rcpt(BC1_EX, Some(293))]), "Node error: 293 sats is below the 294-sat minimum an output to that address can carry");
+        assert_eq!(err(vec![rcpt(BC1_EX, Some(200))]), "Node error: 200 sats is below the 294-sat minimum an output to that address can carry");
+        // … exactly its minimum → built, with that amount
+        let b = send(vec![rcpt(BC1_EX, Some(294))]).unwrap();
+        assert_eq!(b.tx.output[0].value.to_sat(), 294);
+        // each kind of address by its own figure: 329 to a taproot address was built until v415 (294 was the one figure)
+        assert!(err(vec![rcpt(P2TR_EX, Some(329))]).contains("329 sats is below the 330-sat minimum"));
+        assert_eq!(send(vec![rcpt(P2TR_EX, Some(330))]).unwrap().tx.output[0].value.to_sat(), 330);
+        assert!(err(vec![rcpt(P2WSH_EX, Some(329))]).contains("below the 330-sat minimum"));
+        assert!(err(vec![rcpt(P2SH_EX, Some(539))]).contains("below the 540-sat minimum"));
+        assert_eq!(send(vec![rcpt(P2SH_EX, Some(540))]).unwrap().tx.output[0].value.to_sat(), 540);
+        assert!(err(vec![rcpt(P2PKH_EX, Some(545))]).contains("below the 546-sat minimum"));
+        assert_eq!(send(vec![rcpt(P2PKH_EX, Some(546))]).unwrap().tx.output[0].value.to_sat(), 546);
+        assert!(err(vec![rcpt(SP_EX, Some(329))]).contains("below the 330-sat minimum"));
+        // several recipients: each by its own figure, named by its place
+        assert!(err(vec![rcpt(BC1_EX, Some(294)), rcpt(P2TR_EX, Some(300))]).contains("recipient 2: 300 sats is below the 330-sat minimum an output to that address can carry"));
+        assert!(send(vec![rcpt(BC1_EX, Some(294)), rcpt(P2TR_EX, Some(330))]).is_ok());
+        // an amount at or over the minimum is the send it always was (the same coins, the same fee)
+        let big = send(vec![rcpt(BC1_EX, Some(50_000))]).unwrap();
+        assert_eq!((big.tx.output[0].value.to_sat(), big.fee_sats), (50_000, (11 + 68 + 31 * 2) * 2));
+    }
+
+    #[test]
+    fn v416_the_fee_counts_the_real_size_of_each_recipients_output() {
+        let root = root305();
+        let m = CoinMarks::default();
+        let one = |value: u64| { let mut v = Tier2View::default(); let mut a = coin(&"aa".repeat(32), 0, 0, value); a.index = 1; v.utxos = vec![a]; v };
+        let ex = |a: &str| dest_extra_vbytes(&parse_dest(a, Network::Bitcoin).unwrap());
+        assert_eq!((ex(BC1_EX), ex(P2TR_EX), ex(P2WSH_EX), ex(P2SH_EX), ex(P2PKH_EX), ex(SP_EX)), (0, 12, 12, 1, 3, 12));
+        // one P2WPKH coin at the 1 sat/vB floor (250 per 1000 weight units): the fee is never under the transaction's own
+        // size — until v415 a send to a taproot address paid 110 sats for 122 virtual bytes
+        for (dest, max_fee, amount_fee) in [(BC1_EX, 110, 141), (P2TR_EX, 122, 153), (P2WSH_EX, 122, 153), (P2SH_EX, 111, 142), (P2PKH_EX, 113, 144), (SP_EX, 122, 153)] {
+            let max = build_send_tx(&root, Network::Bitcoin, &[rcpt(dest, None)], 250, 7, &one(10_000), &[], &m, None).unwrap();
+            assert_eq!((max.fee_sats, max.tx.vsize() as u64), (max_fee, max_fee), "Max to {dest}: the fee is the transaction's size at 1 sat/vB");
+            let amt = build_send_tx(&root, Network::Bitcoin, &[rcpt(dest, Some(3_000))], 250, 7, &one(10_000), &[], &m, None).unwrap();
+            assert_eq!((amt.fee_sats, amt.tx.vsize() as u64), (amount_fee, amount_fee), "an amount and change to {dest}");
+            // at 2 sat/vB: twice it
+            let two = build_send_tx(&root, Network::Bitcoin, &[rcpt(dest, None)], 500, 7, &one(10_000), &[], &m, None).unwrap();
+            assert_eq!(two.fee_sats, 2 * max_fee);
+            // the quote the Send screen is told names the same fee as the transaction pays
+            let q = coin_quote(dest, Network::Bitcoin, 250, &one(10_000), &[], &m, None, Some(3_000), false);
+            assert_eq!((q.max_fee_sats, q.send_fee_sats), (max_fee, Some(amount_fee)), "the quote for {dest}");
+        }
+        // a send to a bc1q… address is the send it always was
+        let b = build_send_tx(&root, Network::Bitcoin, &[rcpt(BC1_EX, Some(50_000))], 500, 7, &view305(), &[], &m, None).unwrap();
+        assert_eq!(b.fee_sats, (11 + 68 + 31 * 2) * 2);
+        // several recipients: each output's own size
+        let rs = vec![rcpt(BC1_EX, Some(1_000)), rcpt(P2TR_EX, Some(1_000)), rcpt(P2PKH_EX, Some(1_000))];
+        let b = build_send_tx(&root, Network::Bitcoin, &rs, 250, 7, &one(10_000), &[], &m, None).unwrap();
+        assert_eq!((b.fee_sats, b.tx.vsize() as u64), (11 + 68 + 31 * 4 + 12 + 3, 11 + 68 + 31 * 4 + 12 + 3));
+    }
+
+    #[test]
+    fn v416_max_sends_exactly_the_minimum_and_says_what_is_left_when_it_is_less() {
+        let root = root305();
+        let m = CoinMarks::default();
+        let one = |value: u64| { let mut v = Tier2View::default(); let mut a = coin(&"aa".repeat(32), 0, 0, value); a.index = 1; v.utxos = vec![a]; v };
+        // one P2WPKH coin, one output, 1 sat/vB (250 per 1000 weight units): the fee is 11 + 68 + 31 = 110 sats
+        let max_to = |dest: &str, value: u64| build_send_tx(&root, Network::Bitcoin, &[rcpt(dest, None)], 250, 7, &one(value), &[], &m, None);
+        let err = |dest: &str, value: u64| max_to(dest, value).err().map(|e| e.to_string()).unwrap_or_default();
+        // HIS CASE: a coin of 400 sats. 290 are left after the fee — under the minimum. Until v415: "nothing left to send after the fee".
+        assert_eq!(err(BC1_EX, 400), "Node error: after the fee, 290 sats are left — below the 294-sat minimum an output to that address can carry (400 sats of coins, fee 110)");
+        // one sat under the minimum; exactly the minimum (refused until v415: `<=`); one sat over
+        assert!(err(BC1_EX, 110 + 293).contains("293 sats are left — below the 294-sat minimum"));
+        let b = max_to(BC1_EX, 110 + 294).unwrap();
+        assert_eq!((b.tx.output.len(), b.tx.output[0].value.to_sat(), b.fee_sats, b.change_sats), (1, 294, 110, 0), "exactly the minimum is sent");
+        assert_eq!(max_to(BC1_EX, 110 + 295).unwrap().tx.output[0].value.to_sat(), 295);
+        // nothing at all is left: the words of before
+        assert_eq!(err(BC1_EX, 110), "Node error: nothing left to send after the fee: 110 sats of coins, fee 110");
+        assert_eq!(err(BC1_EX, 90), "Node error: nothing left to send after the fee: 90 sats of coins, fee 110");
+        // to a taproot address the minimum is 330 (the fee is read from a send that is built, not written here)
+        let fee_tr = max_to(P2TR_EX, 10_000).unwrap().fee_sats;
+        assert!(err(P2TR_EX, fee_tr + 329).contains("329 sats are left — below the 330-sat minimum"));
+        assert_eq!(max_to(P2TR_EX, fee_tr + 330).unwrap().tx.output[0].value.to_sat(), 330);
+        // several recipients, the last takes what is left: its own minimum, and the words say who took what
+        let two = |value: u64| build_send_tx(&root, Network::Bitcoin, &[rcpt(BC1_EX, Some(1_000)), rcpt(P2TR_EX, None)], 250, 7, &one(value), &[], &m, None);
+        let fee2 = two(50_000).unwrap().fee_sats;
+        assert_eq!(two(1_000 + fee2 + 329).err().map(|e| e.to_string()).unwrap_or_default(),
+            format!("Node error: after the others (1000 sats) and the fee ({fee2}), 329 sats of {} are left for the last recipient — below the 330-sat minimum an output to that address can carry", 1_000 + fee2 + 329));
+        assert_eq!(two(1_000 + fee2 + 330).unwrap().tx.output[1].value.to_sat(), 330);
+        assert!(two(1_000 + fee2).err().map(|e| e.to_string()).unwrap_or_default().contains("nothing left for the last recipient"));
+        // the fee floor is not changed: a rate under 1 sat/vB is charged as 1 sat/vB
+        assert_eq!(build_send_tx(&root, Network::Bitcoin, &[rcpt(BC1_EX, None)], 100, 7, &one(10_000), &[], &m, None).unwrap().fee_sats, 110);
     }
 
     #[test]

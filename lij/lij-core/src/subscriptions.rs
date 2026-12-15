@@ -739,6 +739,9 @@ pub struct StatusView {
     pub change: Option<ChangeOffer>,
     pub change_refused: Option<String>,
     pub receipt: Option<String>,
+    /// the receipt as the merchant sent it, unchecked — `apply_status` keeps it only when it verifies against terms
+    /// this subscription was held under before a move (format r6 §3)
+    pub receipt_any: Option<String>,
     pub refund: Option<Refund>,
 }
 
@@ -776,7 +779,8 @@ pub fn read_status(plan: &Plan, sub_key: &str, first_due: u64, v: &serde_json::V
         .filter(|r| verify_canonical(&plan.plan_key, &agreed_canonical(&plan.plan_id, &plan.terms.digest_hex(), sub_key, first_due), r)).map(|r| r.to_string());
     Ok(StatusView { state: state.to_string(), paid_through: v.get("paid_through").and_then(|x| x.as_u64()),
         next_n: v.get("next").and_then(|n| n.get("n")).and_then(|x| x.as_u64()).and_then(|n| u32::try_from(n).ok()),
-        line: v.get("line").and_then(|x| x.as_str()).map(clean_line).filter(|l| !l.is_empty()), ended, change, change_refused, receipt, refund: read_refund(v) })
+        line: v.get("line").and_then(|x| x.as_str()).map(clean_line).filter(|l| !l.is_empty()), ended, change, change_refused, receipt,
+        receipt_any: v.get("receipt").and_then(|x| x.as_str()).filter(|r| r.len() == 128).map(|r| r.to_string()), refund: read_refund(v) })
 }
 
 /// A sync answer, read (format §10).
@@ -824,6 +828,103 @@ pub fn read_sync(plan_key: &str, v: &serde_json::Value) -> Result<SyncView, Stri
 /// The answer to an end (format §8): when it ends, and the refund's state.
 pub fn read_end(v: &serde_json::Value) -> Result<(u64, Option<Refund>), String> {
     Ok((v.get("ends").and_then(|x| x.as_u64()).ok_or("the merchant's answer does not say when the subscription ends")?, read_refund(v)))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A plan that moved to another provider, or was closed (format round 6; DP 2026-12-12 "Make it be able to change LSP
+// without notice."; 2026-12-15 "agreed with all six. Go.")
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Are these the same terms but for the node that is paid? Everything the plan key signs is equal except
+/// `lightning.nodes` — the version number too: a move makes no new version of the terms.
+pub fn same_but_node(a: &Terms, b: &Terms) -> bool {
+    a.lightning.is_some() && b.lightning.is_some() && Terms { lightning: None, ..a.clone() } == Terms { lightning: None, ..b.clone() }
+}
+
+/// These terms with `node` as the one node that is paid.
+pub fn terms_for_node(t: &Terms, node: &str) -> Terms {
+    Terms { lightning: Some(LightningTerms { nodes: vec![node.to_ascii_lowercase()] }), ..t.clone() }
+}
+
+pub fn node_ok(n: &str) -> bool { n.len() == 66 && (n.starts_with("02") || n.starts_with("03")) && n.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+fn server_ok(s: &str) -> bool { s.len() <= 300 && !s.ends_with('/') && host_of(s).is_some() && !s.chars().any(|c| c == '|' || c.is_control() || c.is_whitespace()) }
+
+/// A "moved" record (format r6 §2): the plan key says where the plan is served now and which node is paid now.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MovedRecord { pub plan_id: String, pub plan_key: String, pub server: String, pub node: String, pub ts: u64, pub sig: String }
+
+fn moved_canonical(plan_id: &str, server: &str, node: &str, ts: u64) -> String { canon("moved", &[plan_id, server, node, &ts.to_string()]) }
+fn closed_canonical(plan_id: &str, ts: u64) -> String { canon("closed", &[plan_id, &ts.to_string()]) }
+
+/// The seller's phone signs a "moved" record with the plan key.
+pub fn sign_moved(plan_sk: &[u8; 32], plan_id: &str, server: &str, node: &str, ts: u64) -> LijResult<serde_json::Value> {
+    let server = server.trim_end_matches('/');
+    if !name_ok(plan_id, 40) || !server_ok(server) || !node_ok(node) || ts == 0 { return Err(err("a moved record names a plan, an https address and a node key")); }
+    Ok(serde_json::json!({ "v": V, "tag": "lijoxSubsMoved", "plan_id": plan_id, "plan_key": public_hex(plan_sk)?, "server": server, "node": node, "ts": ts,
+        "sig": sign_canonical(plan_sk, &moved_canonical(plan_id, server, node, ts))? }))
+}
+
+/// A "moved" record, read: it must be for this plan and carry the signature of the plan key the wallet agreed with.
+pub fn read_moved(json: &str, plan_id: &str, plan_key: &str) -> Result<MovedRecord, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("the moved record does not read: {e}"))?;
+    if v.get("v").and_then(|x| x.as_u64()) != Some(V as u64) || v.get("tag").and_then(|x| x.as_str()) != Some("lijoxSubsMoved") { return Err("this is not a moved record".into()); }
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let r = MovedRecord { plan_id: s("plan_id"), plan_key: s("plan_key"), server: s("server"), node: s("node"), ts: v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0), sig: s("sig") };
+    if r.plan_id != plan_id || r.plan_key != plan_key { return Err("the moved record is for another plan".into()); }
+    if !server_ok(&r.server) || !node_ok(&r.node) || r.ts == 0 { return Err("the moved record names no server or no node".into()); }
+    if !verify_canonical(plan_key, &moved_canonical(&r.plan_id, &r.server, &r.node, r.ts), &r.sig) { return Err("the moved record is not signed by the plan key".into()); }
+    Ok(r)
+}
+
+/// The seller's phone signs a "closed" record: the plan was ended by its seller.
+pub fn sign_closed(plan_sk: &[u8; 32], plan_id: &str, ts: u64) -> LijResult<serde_json::Value> {
+    if !name_ok(plan_id, 40) || ts == 0 { return Err(err("a closed record names a plan")); }
+    Ok(serde_json::json!({ "v": V, "tag": "lijoxSubsClosed", "plan_id": plan_id, "plan_key": public_hex(plan_sk)?, "ts": ts, "sig": sign_canonical(plan_sk, &closed_canonical(plan_id, ts))? }))
+}
+
+/// A "closed" record, read and checked against the plan key: its time.
+pub fn read_closed(json: &str, plan_id: &str, plan_key: &str) -> Result<u64, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("the closed record does not read: {e}"))?;
+    if v.get("v").and_then(|x| x.as_u64()) != Some(V as u64) || v.get("tag").and_then(|x| x.as_str()) != Some("lijoxSubsClosed") { return Err("this is not a closed record".into()); }
+    let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
+    if v.get("plan_id").and_then(|x| x.as_str()) != Some(plan_id) || v.get("plan_key").and_then(|x| x.as_str()) != Some(plan_key) || ts == 0 { return Err("the closed record is for another plan".into()); }
+    if !verify_canonical(plan_key, &closed_canonical(plan_id, ts), v.get("sig").and_then(|x| x.as_str()).unwrap_or("")) { return Err("the closed record is not signed by the plan key".into()); }
+    Ok(ts)
+}
+
+/// The Nostr event that carries a record to subscribers whose plan server no longer answers (format r6 §2): kind
+/// 30078, written and signed by the plan key itself, `d` = lijox-subs-moved-v1:<plan id>, content = the record.
+pub const NOTICE_KIND: u32 = 30078;
+pub fn notice_d(plan_id: &str) -> String { format!("lijox-subs-moved-v1:{plan_id}") }
+
+pub fn notice_event(plan_sk: &[u8; 32], plan_id: &str, record: &serde_json::Value, created_at: u64) -> LijResult<String> {
+    let ev = crate::nwc::sign_event(&secret_key(plan_sk)?, created_at, NOTICE_KIND, vec![vec!["d".to_string(), notice_d(plan_id)]], record.to_string());
+    serde_json::to_string(&ev).map_err(|e| err(format!("the notice does not serialize: {e}")))
+}
+
+/// What a subscriber's wallet asks a relay for.
+pub fn notice_filter(plan_id: &str, plan_key: &str) -> serde_json::Value {
+    serde_json::json!({ "kinds": [NOTICE_KIND], "authors": [plan_key], "#d": [notice_d(plan_id)], "limit": 4 })
+}
+
+/// An event a relay answered with: it must be the plan key's own event for this plan. → its content (a record; the
+/// record's own signature is checked again by `read_moved` / `read_closed`).
+pub fn read_notice(event_json: &str, plan_id: &str, plan_key: &str) -> Result<String, String> {
+    let ev: crate::nwc::Event = serde_json::from_str(event_json).map_err(|e| format!("the notice does not read: {e}"))?;
+    crate::nwc::verify_event(&ev).map_err(|e| format!("the notice does not verify: {e}"))?;
+    if ev.pubkey != plan_key || ev.kind != NOTICE_KIND { return Err("the notice is not the plan key's".into()); }
+    if !ev.tags.iter().any(|t| t.len() >= 2 && t[0] == "d" && t[1] == notice_d(plan_id)) { return Err("the notice is for another plan".into()); }
+    Ok(ev.content)
+}
+
+/// The `later` member of a sync answer (format r6 §4): the terms of a change the subscriber accepted that is not in
+/// force yet, with the plan key's signature.
+pub fn read_later(plan_key: &str, v: &serde_json::Value) -> Result<Option<(Terms, String)>, String> {
+    let Some(l) = v.get("later").filter(|l| l.is_object()) else { return Ok(None) };
+    let terms = parse_terms(l.get("terms").ok_or("the later terms do not read")?)?;
+    let sig = l.get("terms_sig").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if !verify_digest(plan_key, terms.digest(), &sig) { return Err("the later terms are not signed by the plan key".into()); }
+    Ok(Some((terms, sig)))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -898,7 +999,13 @@ pub struct SubRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub end: Option<EndState>,
     /// terms that were replaced by an accepted change, with their signatures — the wallet user's record
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub past_terms: Vec<PastTerms>,
+    /// v417 (format r6): each "moved" record this wallet followed — the seller changed provider; the newest last
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub moved: Vec<MovedNote>,
 }
+
+/// A move this wallet followed: where the plan was served before, where it is served now, the node that is paid now.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MovedNote { pub from_server: String, pub server: String, pub node: String, pub ts: u64, pub at: u64 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LastStatus {
@@ -1035,7 +1142,7 @@ impl SubRecord {
             "next": next, "all_paid": all_paid, "paid_count": paid.len(),
             "paid_through": if last_paid_n > 0 { self.due(last_paid_n + 1) } else { None },
             "payments": self.payments, "last": self.last, "change": self.change, "accepted": self.accepted, "end": self.end,
-            "past_terms": self.past_terms.len(), "why_not_pay": self.why_not_pay(now),
+            "past_terms": self.past_terms.len(), "why_not_pay": self.why_not_pay(now), "moved": self.moved.last(),
         })
     }
 
@@ -1180,6 +1287,11 @@ impl Store {
             None => s.change = None,
         }
         if s.receipt.is_none() { if let Some(r) = &v.receipt { s.receipt = Some(r.clone()); } }
+        if s.receipt.is_none() {
+            if let Some(r) = &v.receipt_any {
+                if s.past_terms.iter().any(|p| verify_canonical(&s.plan.plan_key, &agreed_canonical(&s.plan.plan_id, &p.terms.digest_hex(), &s.sub_key, s.first_due), r)) { s.receipt = Some(r.clone()); }
+            }
+        }
         if let (Some(e), Some(r)) = (s.end.as_mut(), &v.refund) { e.refund = Some(r.clone()); }
         Ok(())
     }
@@ -1218,6 +1330,69 @@ impl Store {
         let e = s.end.as_mut().ok_or("no end was asked for")?;
         e.acked = true; e.ends = Some(ends); e.refund = refund;
         s.tidy(now);
+        Ok(())
+    }
+
+    /// THE SELLER ENDED THIS SUBSCRIPTION AND OWES A REFUND (format r6 §6): the address it is to be paid to. It goes to
+    /// the merchant under the subscription key's signature like any end, and is repeated until the merchant answers.
+    pub fn refund_address_after_end(&mut self, sub_key: &str, refund_to: RefundTo, now: u64) -> Result<(), String> {
+        if self.find_mut(sub_key)?.end.is_some() { return self.refund_readdress(sub_key, refund_to, now); }
+        let s = self.find_mut(sub_key)?;
+        let owed = s.last.as_ref().and_then(|l| l.refund.clone()).filter(|r| matches!(r.state.as_str(), "owed" | "approved" | "expired"));
+        let by_merchant = s.last.as_ref().and_then(|l| l.ended.as_ref()).map(|e| e.by == "merchant").unwrap_or(false);
+        if !by_merchant || owed.is_none() { return Err("no refund is waiting for an address".into()); }
+        s.end = Some(EndState { when: "now".into(), refund_to: Some(refund_to), asked_at: now, acked: false, ends: None, refund: owed });
+        Ok(())
+    }
+
+    /// A "MOVED" RECORD AND THE NEW SERVER'S SYNC ANSWER, TAKEN IN (format r6 §3). Nothing changes unless every check
+    /// holds: the record is the plan key's (`read_moved`) and newer than the last one followed; the answer's terms
+    /// are the plan key's (`read_sync`), the same as terms this subscription is held under but for the node, and
+    /// name the record's node alone; the first due date is this record's; a change that was accepted and has not
+    /// started comes with it (`later`). Then the plan's server and terms are replaced; the old terms, their signature
+    /// and the receipt stay in `past_terms`. Nothing is paid here, and no payment's record is touched.
+    pub fn take_moved(&mut self, sub_key: &str, rec: &MovedRecord, view: &SyncView, later: Option<&(Terms, String)>, now: u64) -> Result<(), String> {
+        let s = self.find_mut(sub_key)?;
+        s.tidy(now);
+        if rec.plan_id != s.plan.plan_id || rec.plan_key != s.plan.plan_key { return Err("the moved record is for another plan".into()); }
+        if s.moved.last().map(|m| rec.ts <= m.ts).unwrap_or(false) { return Err("this wallet followed a newer moved record already".into()); }
+        let (terms, sig) = view.terms.as_ref().ok_or("the new server's answer carries no terms")?;
+        let one_node = |t: &Terms| t.lightning.as_ref().map(|l| l.nodes.len() == 1 && l.nodes[0] == rec.node).unwrap_or(false);
+        if !one_node(terms) { return Err("the new server's terms do not name the node of the moved record".into()); }
+        if view.first_due != s.first_due { return Err("the new server holds another first due date for this subscription".into()); }
+        // which of this subscription's terms the new server holds it under: the ones in force, or a change this
+        // wallet accepted that the merchant already counts as started
+        let accepted_in_force = !same_but_node(&s.plan.terms, terms) && s.accepted.as_ref().map(|a| same_but_node(&a.terms, terms)).unwrap_or(false);
+        if !accepted_in_force && !same_but_node(&s.plan.terms, terms) { return Err("the new server's terms are not this subscription's terms with the new provider's node".into()); }
+        let carried = match (&s.accepted, later, accepted_in_force) {
+            (None, _, _) | (Some(_), _, true) => None,
+            (Some(a), Some((lt, lsig)), false) if same_but_node(&a.terms, lt) && one_node(lt) => Some((lt.clone(), lsig.clone())),
+            (Some(_), _, false) => return Err("the new server does not hold the change this wallet accepted".into()),
+        };
+        // every check held — now the record changes
+        let from_server = s.plan.server.clone();
+        let old = std::mem::replace(&mut s.plan.terms, terms.clone());
+        let old_sig = std::mem::replace(&mut s.plan.terms_sig, sig.clone());
+        s.past_terms.push(PastTerms { terms: old, terms_sig: old_sig, receipt: s.receipt.clone(), until: now });
+        if accepted_in_force { if let Some(a) = s.accepted.take() { if a.receipt.is_some() { s.receipt = a.receipt; } } }
+        else if let (Some(a), Some((lt, lsig))) = (s.accepted.as_mut(), carried) { a.terms = lt; a.terms_sig = lsig; }
+        s.plan.server = rec.server.clone();
+        s.plan_url = rec.server.clone();
+        if let Some(h) = host_of(&rec.server) { s.host = h; }
+        s.change = None; s.terms_behind = None;
+        s.moved.push(MovedNote { from_server, server: rec.server.clone(), node: rec.node.clone(), ts: rec.ts, at: now });
+        if s.moved.len() > 8 { let over = s.moved.len() - 8; s.moved.drain(..over); }
+        Ok(())
+    }
+
+    /// A "closed" record of the plan key, found when the plan server no longer answers: the seller ended the plan.
+    pub fn take_closed(&mut self, sub_key: &str, ts: u64, now: u64) -> Result<(), String> {
+        let s = self.find_mut(sub_key)?;
+        if s.moved.last().map(|m| ts <= m.ts).unwrap_or(false) { return Err("this wallet followed a newer record already".into()); }
+        if s.state == "ended" { return Ok(()); }
+        s.state = "ended".into();
+        let paid_through = s.last.as_ref().and_then(|l| l.paid_through);
+        s.last = Some(LastStatus { state: "ended".into(), at: now, paid_through, line: None, ended: Some(Ended { at: ts, by: "merchant".into(), reason: "The seller closed this plan.".into() }), refund: None, change_refused: None });
         Ok(())
     }
 
@@ -1334,7 +1509,7 @@ pub(crate) fn test_record(sub_sk: &[u8; 32], plan_sk: &[u8; 32], first_due: u64)
         ending: Ending { refund: "none".into() }, change_notice_days: 30, pay_by: vec!["lightning".into()], lightning: Some(LightningTerms { nodes: vec![node] }), onchain: None, free_days_need: None, plan_description: None };
     let plan = Plan { plan_id: "coffee-club".into(), plan_key: public_hex(plan_sk).unwrap(), server: "https://aoi.example/subs".into(), terms_sig: terms.sign(plan_sk).unwrap(), terms, line: None };
     SubRecord { sub_key: public_hex(sub_sk).unwrap(), c: 0, plan, host: "aoi.example".into(), signup: None, receipt: None, first_due, agreed_at: first_due, state: "active".into(),
-        payments: vec![], needs_sync: false, plan_url: "https://aoi.example/subs/coffee-club".into(), last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: vec![] }
+        payments: vec![], needs_sync: false, plan_url: "https://aoi.example/subs/coffee-club".into(), last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: vec![], moved: vec![] }
 }
 
 #[cfg(test)]
@@ -1676,7 +1851,7 @@ mod tests {
         let t = terms_sat();
         SubRecord { sub_key: V_SUB_KEY.into(), c: 0, plan: check_plan(&plan_json(&t, "https://aoi.example/subs"), "aoi.example").unwrap(), host: "aoi.example".into(),
             signup: None, receipt: Some("r".into()), first_due: T0, agreed_at: T0, state: "active".into(), payments: vec![], needs_sync: false,
-            plan_url: "https://aoi.example/subs/coffee-club".into(), last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: vec![] }
+            plan_url: "https://aoi.example/subs/coffee-club".into(), last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: vec![], moved: vec![] }
     }
 
     #[test]
@@ -1746,6 +1921,188 @@ mod tests {
         st3.apply_sync(V_SUB_KEY, &[(1, T0 + 5, inv1.payment_hash.clone())]).unwrap();
         assert_eq!(st3.find(V_SUB_KEY).unwrap().payments.len(), 1);
         assert_eq!(st3.find(V_SUB_KEY).unwrap().payments[0].state, "paid");
+    }
+
+    // ── S78 (format round 6): a plan moves to another provider, or is closed ──
+    const NEW_NODE_SK: [u8; 32] = [0x43; 32];
+    fn new_node() -> String { let secp = Secp256k1::new(); hex::encode(PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&NEW_NODE_SK).unwrap()).serialize()) }
+    const NEW_SERVER: &str = "https://new.example/subs/s/0123456789abcdef/coffee-club";
+    fn moved_rec(ts: u64) -> MovedRecord { read_moved(&sign_moved(&PLAN_SK, "coffee-club", NEW_SERVER, &new_node(), ts).unwrap().to_string(), "coffee-club", &public_hex(&PLAN_SK).unwrap()).unwrap() }
+    fn sync_view(t: &Terms, first_due: u64) -> SyncView {
+        SyncView { state: "active".into(), terms_version: t.terms_version, terms_digest: t.digest_hex(), first_due, paid: vec![], receipt: None, terms: Some((t.clone(), t.sign(&PLAN_SK).unwrap())) }
+    }
+
+    #[test]
+    fn s78_a_moved_record_and_a_closed_record_are_the_plan_keys_or_nothing() {
+        let key = public_hex(&PLAN_SK).unwrap();
+        let j = sign_moved(&PLAN_SK, "coffee-club", &format!("{NEW_SERVER}/"), &new_node(), T0).unwrap();
+        assert_eq!(j["server"], NEW_SERVER, "a trailing slash is not part of the address");
+        let r = read_moved(&j.to_string(), "coffee-club", &key).unwrap();
+        assert_eq!((r.server.as_str(), r.node.clone(), r.ts), (NEW_SERVER, new_node(), T0));
+        assert!(read_moved(&j.to_string(), "tea-club", &key).is_err(), "another plan");
+        assert!(read_moved(&j.to_string(), "coffee-club", &public_hex(&SUB_SK).unwrap()).is_err(), "another plan key");
+        for (k, v) in [("server", serde_json::json!("https://evil.example/subs/s/0123456789abcdef/coffee-club")), ("node", serde_json::json!(node_hex())), ("ts", serde_json::json!(T0 + 1))] {
+            let mut bad = j.clone(); bad[k] = v;
+            assert!(read_moved(&bad.to_string(), "coffee-club", &key).unwrap_err().contains("not signed"), "{k} is inside the signature");
+        }
+        assert!(read_moved(&sign_moved(&SUB_SK, "coffee-club", NEW_SERVER, &new_node(), T0).unwrap().to_string(), "coffee-club", &key).is_err(), "signed by another key");
+        assert!(sign_moved(&PLAN_SK, "coffee-club", "http://new.example/x", &new_node(), T0).is_err(), "https only");
+        assert!(sign_moved(&PLAN_SK, "coffee-club", NEW_SERVER, "02ff", T0).is_err());
+        let c = sign_closed(&PLAN_SK, "coffee-club", T0 + 5).unwrap();
+        assert_eq!(read_closed(&c.to_string(), "coffee-club", &key).unwrap(), T0 + 5);
+        let mut bad = c.clone(); bad["ts"] = serde_json::json!(T0 + 6);
+        assert!(read_closed(&bad.to_string(), "coffee-club", &key).is_err());
+        assert!(read_closed(&j.to_string(), "coffee-club", &key).is_err(), "a moved record is not a closed record");
+        assert!(read_moved(&c.to_string(), "coffee-club", &key).is_err());
+        // the Nostr notice: written and signed by the plan key itself
+        let ev = notice_event(&PLAN_SK, "coffee-club", &j, T0 + 9).unwrap();
+        assert_eq!(read_notice(&ev, "coffee-club", &key).unwrap(), j.to_string());
+        assert!(read_notice(&ev, "tea-club", &key).is_err(), "another plan's d tag");
+        assert!(read_notice(&notice_event(&SUB_SK, "coffee-club", &j, T0 + 9).unwrap(), "coffee-club", &key).is_err(), "another author");
+        let mut e: serde_json::Value = serde_json::from_str(&ev).unwrap(); e["content"] = serde_json::json!("{}");
+        assert!(read_notice(&e.to_string(), "coffee-club", &key).is_err(), "a changed content breaks the event");
+        let f = notice_filter("coffee-club", &key);
+        assert_eq!((f["kinds"][0].as_u64(), f["authors"][0].as_str(), f["#d"][0].as_str()), (Some(30078), Some(key.as_str()), Some("lijox-subs-moved-v1:coffee-club")));
+    }
+
+    #[test]
+    fn s78_moved_terms_are_the_same_terms_but_for_the_node() {
+        let t = terms_sat();
+        let m = terms_for_node(&t, &new_node());
+        assert!(same_but_node(&t, &m) && same_but_node(&m, &t));
+        assert_eq!(m.terms_version, t.terms_version, "a move makes no new version");
+        assert_ne!(m.digest_hex(), t.digest_hex(), "the node is inside what the plan key signs");
+        assert!(!same_but_node(&t, &Terms { grace_days: 8, ..m.clone() }));
+        assert!(!same_but_node(&t, &Terms { terms_version: 2, ..m.clone() }));
+        assert!(!same_but_node(&t, &changed(&|x| x.price.by_payment[0].amount = "9000".into())));
+        assert!(!same_but_node(&t, &Terms { lightning: None, ..t.clone() }), "terms that name no node are not moved terms");
+    }
+
+    #[test]
+    fn s78_a_wallet_follows_a_move_only_when_every_check_holds() {
+        let t = terms_sat();
+        let m = terms_for_node(&t, &new_node());
+        let mut s = Store { subs: vec![record()] };
+        let before = s.clone();
+        let rec = moved_rec(T0 + 100);
+        // each failed check leaves the record exactly as it was
+        let third = terms_for_node(&t, &format!("02{}", "bb".repeat(32)));
+        for (why, view) in [
+            ("other terms", sync_view(&Terms { grace_days: 8, ..m.clone() }, T0)),
+            ("the old node", sync_view(&t, T0)),
+            ("a third node", sync_view(&third, T0)),
+            ("another first due date", sync_view(&m, T0 + 86_400)),
+            ("no terms", SyncView { terms: None, ..sync_view(&m, T0) }),
+        ] {
+            assert!(s.take_moved(V_SUB_KEY, &rec, &view, None, T0 + 200).is_err(), "{why}");
+            assert_eq!(s, before, "{why}: nothing changed");
+        }
+        assert!(s.take_moved(V_SUB_KEY, &MovedRecord { plan_id: "tea-club".into(), ..rec.clone() }, &sync_view(&m, T0), None, T0 + 200).is_err());
+        assert_eq!(s, before);
+        // every check holds
+        s.take_moved(V_SUB_KEY, &rec, &sync_view(&m, T0), None, T0 + 200).unwrap();
+        let r = s.find(V_SUB_KEY).unwrap();
+        assert_eq!((r.plan.server.as_str(), r.plan_url.as_str(), r.host.as_str()), (NEW_SERVER, NEW_SERVER, "new.example"));
+        assert_eq!(r.plan.terms, m);
+        assert!(verify_digest(&r.plan.plan_key, r.plan.terms.digest(), &r.plan.terms_sig), "the record holds the plan key's signature over the moved terms");
+        assert_eq!(r.past_terms.len(), 1);
+        assert_eq!((r.past_terms[0].terms.clone(), r.past_terms[0].receipt.as_deref(), r.past_terms[0].until), (t.clone(), Some("r"), T0 + 200), "the agreed terms and their receipt stay on record");
+        assert_eq!(r.receipt.as_deref(), Some("r"), "the receipt of the agreement is still the receipt");
+        assert_eq!(r.moved.len(), 1);
+        assert_eq!((r.moved[0].from_server.as_str(), r.moved[0].node.clone(), r.moved[0].ts, r.moved[0].at), ("https://aoi.example/subs", new_node(), T0 + 100, T0 + 200));
+        assert_eq!(r.card(T0 + 300)["moved"]["server"], NEW_SERVER);
+        assert_eq!((r.first_due, r.payments.len(), r.state.as_str()), (T0, 0, "active"), "no payment record and no date is touched");
+        // an invoice is now taken from the new node and from no other
+        let desc = invoice_description("coffee-club", 1, &payment_tag(&k(), 1));
+        assert!(check(&r.plan.terms, 1, T0, T0, &answer(&m, 1, 8_000_000, &desc, &NEW_NODE_SK, &PLAN_SK, T0, 600, None, 1)).is_ok());
+        assert!(check(&r.plan.terms, 1, T0, T0, &good(1)).unwrap_err().contains("not from a node the plan names"), "the old provider's node is no longer paid");
+        // the same record, or an older one, is not followed twice
+        assert!(s.take_moved(V_SUB_KEY, &rec, &sync_view(&m, T0), None, T0 + 300).is_err());
+        assert!(s.take_moved(V_SUB_KEY, &moved_rec(T0 + 50), &sync_view(&m, T0), None, T0 + 300).is_err());
+    }
+
+    #[test]
+    fn s78_a_change_that_was_accepted_moves_with_the_subscription() {
+        let t = terms_sat();
+        let v2 = Terms { terms_version: 2, grace_days: 5, ..t.clone() };
+        let (m1, m2) = (terms_for_node(&t, &new_node()), terms_for_node(&v2, &new_node()));
+        let mut rec0 = record();
+        rec0.accepted = Some(AcceptedChange { terms: v2.clone(), terms_sig: v2.sign(&PLAN_SK).unwrap(), starts: T0 + 400 * 86_400, receipt: Some("r2".into()), accepted_at: T0 });
+        let rec = moved_rec(T0 + 100);
+        // the new server does not hold the accepted change: nothing is taken
+        let mut s = Store { subs: vec![rec0.clone()] };
+        assert!(s.take_moved(V_SUB_KEY, &rec, &sync_view(&m1, T0), None, T0 + 200).unwrap_err().contains("does not hold the change"));
+        let other = Terms { terms_version: 2, grace_days: 6, ..m1.clone() };
+        assert!(s.take_moved(V_SUB_KEY, &rec, &sync_view(&m1, T0), Some(&(other.clone(), other.sign(&PLAN_SK).unwrap())), T0 + 200).is_err(), "a later version that is not the accepted one");
+        assert_eq!(s.subs[0], rec0);
+        // it does: both sets of terms move
+        s.take_moved(V_SUB_KEY, &rec, &sync_view(&m1, T0), Some(&(m2.clone(), m2.sign(&PLAN_SK).unwrap())), T0 + 200).unwrap();
+        let r = s.find(V_SUB_KEY).unwrap();
+        assert_eq!(r.plan.terms, m1);
+        let a = r.accepted.as_ref().unwrap();
+        assert_eq!((a.terms.clone(), a.starts, a.receipt.as_deref()), (m2.clone(), T0 + 400 * 86_400, Some("r2")));
+        assert!(verify_digest(&r.plan.plan_key, a.terms.digest(), &a.terms_sig));
+        // the merchant already counts the accepted change as started: it becomes the terms in force
+        let mut s = Store { subs: vec![rec0] };
+        s.take_moved(V_SUB_KEY, &rec, &sync_view(&m2, T0), None, T0 + 200).unwrap();
+        let r = s.find(V_SUB_KEY).unwrap();
+        assert_eq!((r.plan.terms.clone(), r.accepted.is_none(), r.receipt.as_deref()), (m2, true, Some("r2")));
+        // the `later` member of a sync answer is the plan key's or nothing
+        let key = public_hex(&PLAN_SK).unwrap();
+        let ok = serde_json::json!({ "later": { "terms": serde_json::to_value(&v2).unwrap(), "terms_sig": v2.sign(&PLAN_SK).unwrap(), "starts": 5 } });
+        assert_eq!(read_later(&key, &ok).unwrap().unwrap().0, v2);
+        assert!(read_later(&key, &serde_json::json!({ "later": { "terms": serde_json::to_value(&v2).unwrap(), "terms_sig": v2.sign(&SUB_SK).unwrap() } })).is_err());
+        assert!(read_later(&key, &serde_json::json!({})).unwrap().is_none());
+    }
+
+    #[test]
+    fn s78_after_a_move_a_receipt_of_the_agreement_is_still_taken() {
+        let t = terms_sat();
+        let m = terms_for_node(&t, &new_node());
+        let mut rec0 = record(); rec0.receipt = None;
+        let mut s = Store { subs: vec![rec0] };
+        s.take_moved(V_SUB_KEY, &moved_rec(T0 + 100), &sync_view(&m, T0), None, T0 + 200).unwrap();
+        let plan = s.find(V_SUB_KEY).unwrap().plan.clone();
+        // the seller's phone signs the receipt over the agreement as the subscriber signed it — with the OLD digest
+        let old_receipt = sign_canonical(&PLAN_SK, &agreed_canonical("coffee-club", &t.digest_hex(), V_SUB_KEY, T0)).unwrap();
+        let v = read_status(&plan, V_SUB_KEY, T0, &serde_json::json!({ "state": "active", "receipt": old_receipt })).unwrap();
+        assert!(v.receipt.is_none() && v.receipt_any.is_some());
+        s.apply_status(V_SUB_KEY, &v, T0 + 300).unwrap();
+        assert_eq!(s.find(V_SUB_KEY).unwrap().receipt.as_deref(), Some(old_receipt.as_str()));
+        // one that verifies against nothing this subscription was held under is not kept
+        let mut rec1 = record(); rec1.receipt = None;
+        let mut s = Store { subs: vec![rec1] };
+        s.take_moved(V_SUB_KEY, &moved_rec(T0 + 100), &sync_view(&m, T0), None, T0 + 200).unwrap();
+        let forged = sign_canonical(&SUB_SK, &agreed_canonical("coffee-club", &t.digest_hex(), V_SUB_KEY, T0)).unwrap();
+        let v = read_status(&plan, V_SUB_KEY, T0, &serde_json::json!({ "state": "active", "receipt": forged })).unwrap();
+        s.apply_status(V_SUB_KEY, &v, T0 + 300).unwrap();
+        assert!(s.find(V_SUB_KEY).unwrap().receipt.is_none());
+    }
+
+    #[test]
+    fn s78_a_refund_address_goes_out_after_the_seller_ended_and_a_closed_record_ends() {
+        let mut s = Store { subs: vec![record()] };
+        let to = RefundTo::Lnaddr("r1@pay.example".into());
+        assert!(s.refund_address_after_end(V_SUB_KEY, to.clone(), T0).is_err(), "nothing ended, nothing owed");
+        let plan = s.find(V_SUB_KEY).unwrap().plan.clone();
+        let st = |by: &str, state: &str| read_status(&plan, V_SUB_KEY, T0, &serde_json::json!({ "state": "ended", "ended": { "at": T0 + 10, "by": by, "reason": "" }, "refund": { "amount_msat": 4_000_000, "state": state } })).unwrap();
+        s.apply_status(V_SUB_KEY, &st("subscriber", "approved"), T0 + 20).unwrap();
+        assert!(s.refund_address_after_end(V_SUB_KEY, to.clone(), T0 + 30).is_err(), "only after the SELLER ended");
+        s.apply_status(V_SUB_KEY, &st("merchant", "paid"), T0 + 20).unwrap();
+        assert!(s.refund_address_after_end(V_SUB_KEY, to.clone(), T0 + 30).is_err(), "a paid refund takes no address");
+        s.apply_status(V_SUB_KEY, &st("merchant", "approved"), T0 + 20).unwrap();
+        s.refund_address_after_end(V_SUB_KEY, to.clone(), T0 + 30).unwrap();
+        let e = s.find(V_SUB_KEY).unwrap().end.clone().unwrap();
+        assert_eq!((e.when.as_str(), e.refund_to.clone(), e.acked, e.refund.as_ref().map(|r| r.amount_msat)), ("now", Some(to), false, Some(4_000_000)));
+        // a second address replaces the first while the refund is not paid
+        s.refund_address_after_end(V_SUB_KEY, RefundTo::Lnaddr("r2@pay.example".into()), T0 + 40).unwrap();
+        assert_eq!(s.find(V_SUB_KEY).unwrap().end.as_ref().unwrap().refund_to, Some(RefundTo::Lnaddr("r2@pay.example".into())));
+        // a closed record of the plan key ends a subscription whose server is gone
+        let mut s = Store { subs: vec![record()] };
+        s.take_closed(V_SUB_KEY, T0 + 50, T0 + 60).unwrap();
+        let r = s.find(V_SUB_KEY).unwrap();
+        assert_eq!((r.state.as_str(), r.last.as_ref().unwrap().ended.as_ref().unwrap().by.as_str()), ("ended", "merchant"));
+        assert_eq!(r.why_not_pay(T0 + 70), Some("ended"));
     }
 
     #[test]
@@ -1880,7 +2237,7 @@ mod tests {
         let t2 = { let mut t = base.clone(); t.terms_version = 2; t.price.by_payment = vec![PriceStep { from: 1, amount: "8000".into() }, PriceStep { from: 2, amount: "9500".into() }]; t };
         let month = 86_400 * 31;
         let offer = ChangeOffer { terms: t2.clone(), terms_sig: t2.sign(&PLAN_SK).unwrap(), starts: T0 + 2 * month, notice_given: T0, seen_at: 0 };
-        let view = |change: Option<ChangeOffer>, next_n| StatusView { state: "active".into(), paid_through: None, next_n, line: None, ended: None, change, change_refused: None, receipt: None, refund: None };
+        let view = |change: Option<ChangeOffer>, next_n| StatusView { state: "active".into(), paid_through: None, next_n, line: None, ended: None, change, change_refused: None, receipt: None, receipt_any: None, refund: None };
         st.apply_status(V_SUB_KEY, &view(Some(offer.clone()), Some(1)), T0 + 100).unwrap();
         assert_eq!(st.find(V_SUB_KEY).unwrap().change.as_ref().unwrap().seen_at, T0 + 100);
         st.apply_status(V_SUB_KEY, &view(Some(offer.clone()), Some(1)), T0 + 900).unwrap();
@@ -2103,7 +2460,7 @@ mod tests {
         let t2 = { let mut t = base.clone(); t.terms_version = 2; t.price.by_payment = vec![PriceStep { from: 1, amount: "8000".into() }, PriceStep { from: 2, amount: "9500".into() }]; t };
         let starts = due2 + 86_400;
         let offer = ChangeOffer { terms: t2.clone(), terms_sig: t2.sign(&PLAN_SK).unwrap(), starts, notice_given: starts - 30 * 86_400, seen_at: 0 };
-        let view = |change: Option<ChangeOffer>, next_n| StatusView { state: "active".into(), paid_through: None, next_n, line: None, ended: None, change, change_refused: None, receipt: None, refund: None };
+        let view = |change: Option<ChangeOffer>, next_n| StatusView { state: "active".into(), paid_through: None, next_n, line: None, ended: None, change, change_refused: None, receipt: None, receipt_any: None, refund: None };
         st.apply_status(V_SUB_KEY, &view(Some(offer.clone()), Some(2)), T0 + 100).unwrap();
         // payment 2 is due before the start: Pay is offered, under the agreed terms
         let rec = st.find(V_SUB_KEY).unwrap();
