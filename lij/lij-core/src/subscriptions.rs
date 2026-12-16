@@ -796,6 +796,49 @@ pub struct SyncView {
     /// the terms the merchant holds this subscription under, with the plan key's signature (round 3: a sync answer
     /// carries them, so a wallet whose copy is older — or lost — has them without asking for the plan again)
     pub terms: Option<(Terms, String)>,
+    /// v418: the subscriber's own signed agreement or accept for those terms, as the merchant took it (`own`)
+    pub own: Option<OwnSigned>,
+}
+
+/// THE SUBSCRIBER'S OWN SIGNATURE FOR THE TERMS A SYNC ANSWER CARRIES (v418; DP 2026-12-15 "Yes" to "the wallet keeps
+/// the old terms unless the sync carries the subscriber's own signed accept"). A merchant holds every subscriber's
+/// signed agreement (`agree`) and each signed accept of a change (`accept`); it hands back the one that covers the
+/// terms it says the subscription is under. `nodes` is a hint and nothing more: the nodes those terms named when
+/// they were signed, for a plan that has since moved to another provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnSigned { pub kind: String, pub plan_id: String, pub sub_key: String, pub terms_version: u32, pub terms_digest: String, pub ts: u64, pub signup: String, pub sig: String, pub nodes: Vec<String> }
+
+/// Read leniently: an answer without `own`, or with one that does not read, has none (a merchant on an older release
+/// sends none). It is never an error — what follows from "none" is decided in `apply_sync_view`.
+fn read_own(v: &serde_json::Value) -> Option<OwnSigned> {
+    let o = v.get("own").filter(|o| o.is_object())?;
+    let kind = o.get("kind").and_then(|x| x.as_str()).filter(|k| *k == "agree" || *k == "accept")?;
+    let b = o.get("body").filter(|b| b.is_object())?;
+    let s = |k: &str| b.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let (sig, digest) = (s("sig"), s("terms_digest"));
+    if sig.len() != 128 || digest.len() != 64 { return None; }
+    let nodes: Vec<String> = o.get("nodes").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|n| n.as_str()).filter(|n| node_ok(n)).take(16).map(|n| n.to_string()).collect()).unwrap_or_default();
+    Some(OwnSigned { kind: kind.to_string(), plan_id: s("plan_id"), sub_key: s("sub_key"),
+        terms_version: b.get("terms_version").and_then(|x| x.as_u64()).and_then(|n| u32::try_from(n).ok())?, terms_digest: digest,
+        ts: b.get("ts").and_then(|x| x.as_u64())?, signup: s("signup"), sig, nodes })
+}
+
+/// Does `own` show that the subscription key `sub_key` itself signed for `terms`? Three things, all of them:
+/// it names this plan, this key and this version; the digest it was signed over is the digest of `terms`, or of the
+/// same terms under another node that is paid (a plan that moved: nothing but the node differs, and the terms in
+/// hand carry the plan key's signature); and the signature over the format's own words for an agreement or an accept
+/// is this key's. A merchant cannot make one: it does not hold the subscription key.
+pub fn own_holds(sub_key: &str, plan_id: &str, terms: &Terms, own: &OwnSigned, known_nodes: &[String]) -> bool {
+    if own.plan_id != plan_id || own.sub_key != sub_key || own.terms_version != terms.terms_version { return false; }
+    let linked = own.terms_digest == terms.digest_hex()
+        || (terms.lightning.is_some() && own.nodes.iter().chain(known_nodes.iter()).take(48).any(|n| node_ok(n) && terms_for_node(terms, n).digest_hex() == own.terms_digest));
+    if !linked { return false; }
+    let c = match own.kind.as_str() {
+        "agree" => canon("agree", &[plan_id, &own.terms_version.to_string(), &own.terms_digest, sub_key, &own.signup, &own.ts.to_string()]),
+        "accept" => canon("accept", &[plan_id, sub_key, &own.terms_version.to_string(), &own.terms_digest, &own.ts.to_string()]),
+        _ => return false,
+    };
+    verify_canonical(sub_key, &c, &own.sig)
 }
 
 pub fn read_sync(plan_key: &str, v: &serde_json::Value) -> Result<SyncView, String> {
@@ -822,7 +865,7 @@ pub fn read_sync(plan_key: &str, v: &serde_json::Value) -> Result<SyncView, Stri
     };
     Ok(SyncView { state: state.to_string(), terms_version: v.get("terms_version").and_then(|x| x.as_u64()).unwrap_or(0) as u32, terms_digest,
         first_due: v.get("first_due").and_then(|x| x.as_u64()).ok_or("the sync answer carries no first due date")?, paid,
-        receipt: v.get("receipt").and_then(|x| x.as_str()).map(|r| r.to_string()), terms })
+        receipt: v.get("receipt").and_then(|x| x.as_str()).map(|r| r.to_string()), terms, own: read_own(v) })
 }
 
 /// The answer to an end (format §8): when it ends, and the refund's state.
@@ -995,6 +1038,9 @@ pub struct SubRecord {
     /// the merchant holds this subscription under terms this wallet has no copy of (a restore from an older copy, or
     /// lost records): Pay waits until the wallet has those terms (`adopt_terms`)
     #[serde(default, skip_serializing_if = "Option::is_none")] pub terms_behind: Option<String>,
+    /// v418: those terms themselves, when the merchant handed them over and this wallet could not show it had signed
+    /// for them. They are shown for a look and are NEVER the record's terms without the wallet user's tap (`behind_use`)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub behind: Option<BehindTerms>,
     /// the end the wallet user asked for; repeated at each open until the merchant answers OK
     #[serde(default, skip_serializing_if = "Option::is_none")] pub end: Option<EndState>,
     /// terms that were replaced by an accepted change, with their signatures — the wallet user's record
@@ -1037,10 +1083,25 @@ pub struct EndState {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub ends: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub refund: Option<Refund>,
 }
+/// Terms the merchant says a subscription is under, kept for the wallet user's look (v418).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BehindTerms { pub terms: Terms, pub terms_sig: String, #[serde(default)] pub seen_at: u64 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PastTerms { pub terms: Terms, pub terms_sig: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub receipt: Option<String>, pub until: u64 }
 
 impl SubRecord {
+    /// Every node the terms this record holds, or held, name as the node that is paid (v418: to tell "the same terms
+    /// under another node" in `own_holds`).
+    fn own_nodes(&self) -> Vec<String> {
+        let mut all: Vec<&Terms> = vec![&self.plan.terms];
+        if let Some(a) = &self.accepted { all.push(&a.terms); }
+        for p in &self.past_terms { all.push(&p.terms); }
+        let mut out: Vec<String> = Vec::new();
+        for t in all { if let Some(l) = &t.lightning { for n in &l.nodes { if !out.contains(n) { out.push(n.clone()); } } } }
+        out
+    }
+
     /// The next payment number that is neither paid nor on its way.
     pub fn next_n(&self) -> u32 {
         let mut n = 1;
@@ -1142,7 +1203,7 @@ impl SubRecord {
             "next": next, "all_paid": all_paid, "paid_count": paid.len(),
             "paid_through": if last_paid_n > 0 { self.due(last_paid_n + 1) } else { None },
             "payments": self.payments, "last": self.last, "change": self.change, "accepted": self.accepted, "end": self.end,
-            "past_terms": self.past_terms.len(), "why_not_pay": self.why_not_pay(now), "moved": self.moved.last(),
+            "past_terms": self.past_terms.len(), "why_not_pay": self.why_not_pay(now), "moved": self.moved.last(), "behind": self.behind,
         })
     }
 
@@ -1235,21 +1296,38 @@ impl Store {
 
     /// The merchant's sync answer, taken in: payments the merchant holds and this record lacks are written as paid; a
     /// send this record still shows on its way stays so (its own outcome decides it). Then Pay may be offered again.
-    /// Terms the merchant holds and this wallet lacks (a restore from an older copy) make Pay wait for `adopt_terms`.
+    /// Terms the merchant holds and this wallet lacks (a restore from an older copy) make Pay wait.
+    /// v418 (DP 2026-12-15 "Yes"): THE PLAN KEY'S SIGNATURE ALONE NO LONGER MAKES OTHER TERMS THE RECORD'S. Until v417
+    /// a sync answer that carried terms this wallet did not hold replaced the record's terms at once — terms the
+    /// wallet user had never accepted could arrive that way, with no Accept step. Now they become the record's only
+    /// when the answer also carries THIS subscription key's own signature for them (`own`, checked by `own_holds`):
+    /// the agreement or the accept this wallet itself signed before it lost its copy. Without it the record keeps its
+    /// terms; the carried terms are kept beside them for the wallet user's look (`behind`), Pay waits, and one tap
+    /// (`behind_use`) or the end of the subscription decides.
     pub fn apply_sync_view(&mut self, sub_key: &str, v: &SyncView, now: u64) -> Result<(), String> {
         self.apply_sync(sub_key, &v.paid)?;
         let s = self.find_mut(sub_key)?;
         let have = s.plan.terms.digest_hex() == v.terms_digest || s.accepted.as_ref().map(|a| a.terms.digest_hex() == v.terms_digest).unwrap_or(false);
         match (&v.terms, have) {
-            (_, true) => s.terms_behind = None,
-            // the answer carries the terms themselves (checked against the plan key by read_sync): they are the record's
-            (Some((terms, sig)), false) => {
+            (_, true) => { s.terms_behind = None; s.behind = None; }
+            // the answer carries the terms themselves (checked against the plan key by read_sync) AND this key's own
+            // signature for them: this wallet agreed to them before — they are the record's
+            (Some((terms, sig)), false) if v.own.as_ref().map(|o| own_holds(&s.sub_key, &s.plan.plan_id, terms, o, &s.own_nodes())).unwrap_or(false) => {
                 let old = std::mem::replace(&mut s.plan.terms, terms.clone());
                 let old_sig = std::mem::replace(&mut s.plan.terms_sig, sig.clone());
                 s.past_terms.push(PastTerms { terms: old, terms_sig: old_sig, receipt: s.receipt.take(), until: now });
-                s.terms_behind = None; s.accepted = None; s.change = None;
+                s.terms_behind = None; s.behind = None; s.accepted = None; s.change = None;
             }
-            (None, false) => s.terms_behind = Some(v.terms_digest.clone()),
+            // the terms themselves, and nothing of this wallet's own to show it signed for them: kept for a look
+            (Some((terms, sig)), false) => {
+                let seen_at = s.behind.as_ref().filter(|b| b.terms.digest_hex() == v.terms_digest).map(|b| b.seen_at).unwrap_or(now);
+                s.terms_behind = Some(v.terms_digest.clone());
+                s.behind = Some(BehindTerms { terms: terms.clone(), terms_sig: sig.clone(), seen_at });
+            }
+            (None, false) => {
+                if s.behind.as_ref().map(|b| b.terms.digest_hex() != v.terms_digest).unwrap_or(false) { s.behind = None; }
+                s.terms_behind = Some(v.terms_digest.clone());
+            }
         }
         if v.state == "ended" { s.state = "ended".into(); }
         if s.receipt.is_none() {
@@ -1260,14 +1338,31 @@ impl Store {
         Ok(())
     }
 
-    /// The plan fetched again holds the terms the merchant says this subscription is under: they become the record's.
+    /// The plan fetched again holds the terms the merchant says this subscription is under (a merchant whose sync
+    /// answer does not carry them). v418: they are kept for the wallet user's look (`behind`) — until v417 they became
+    /// the record's here, on the plan key's signature alone.
     pub fn adopt_terms(&mut self, sub_key: &str, plan: &Plan, now: u64) -> Result<(), String> {
         let s = self.find_mut(sub_key)?;
         if plan.plan_key != s.plan.plan_key || plan.plan_id != s.plan.plan_id { return Err("that is another plan".into()); }
         if s.terms_behind.as_deref() != Some(plan.terms.digest_hex().as_str()) { return Err("the plan's terms are not the terms the merchant holds for this subscription".into()); }
-        let old = std::mem::replace(&mut s.plan, plan.clone());
-        s.past_terms.push(PastTerms { terms: old.terms, terms_sig: old.terms_sig, receipt: s.receipt.take(), until: now });
-        s.terms_behind = None; s.accepted = None; s.change = None;
+        let seen_at = s.behind.as_ref().filter(|b| b.terms == plan.terms).map(|b| b.seen_at).unwrap_or(now);
+        s.behind = Some(BehindTerms { terms: plan.terms.clone(), terms_sig: plan.terms_sig.clone(), seen_at });
+        Ok(())
+    }
+
+    /// THE WALLET USER'S TAP (v418): the terms the merchant holds this subscription under — which this wallet did not
+    /// hold and could not show it had signed for — become the record's. Nothing but this tap does that. The terms
+    /// they replace are kept with their signature and receipt, as after an accepted change.
+    pub fn behind_use(&mut self, sub_key: &str, now: u64) -> Result<(), String> {
+        let s = self.find_mut(sub_key)?;
+        if s.state == "ended" { return Err("this subscription has ended".into()); }
+        let b = s.behind.clone().ok_or("no terms are waiting for a look")?;
+        if s.terms_behind.as_deref() != Some(b.terms.digest_hex().as_str()) { return Err("the merchant has since named other terms: look again".into()); }
+        if !verify_digest(&s.plan.plan_key, b.terms.digest(), &b.terms_sig) { return Err("those terms are not signed by the plan key".into()); }
+        let old = std::mem::replace(&mut s.plan.terms, b.terms);
+        let old_sig = std::mem::replace(&mut s.plan.terms_sig, b.terms_sig);
+        s.past_terms.push(PastTerms { terms: old, terms_sig: old_sig, receipt: s.receipt.take(), until: now });
+        s.terms_behind = None; s.behind = None; s.accepted = None; s.change = None;
         Ok(())
     }
 
@@ -1379,7 +1474,7 @@ impl Store {
         s.plan.server = rec.server.clone();
         s.plan_url = rec.server.clone();
         if let Some(h) = host_of(&rec.server) { s.host = h; }
-        s.change = None; s.terms_behind = None;
+        s.change = None; s.terms_behind = None; s.behind = None;
         s.moved.push(MovedNote { from_server, server: rec.server.clone(), node: rec.node.clone(), ts: rec.ts, at: now });
         if s.moved.len() > 8 { let over = s.moved.len() - 8; s.moved.drain(..over); }
         Ok(())
@@ -1509,7 +1604,7 @@ pub(crate) fn test_record(sub_sk: &[u8; 32], plan_sk: &[u8; 32], first_due: u64)
         ending: Ending { refund: "none".into() }, change_notice_days: 30, pay_by: vec!["lightning".into()], lightning: Some(LightningTerms { nodes: vec![node] }), onchain: None, free_days_need: None, plan_description: None };
     let plan = Plan { plan_id: "coffee-club".into(), plan_key: public_hex(plan_sk).unwrap(), server: "https://aoi.example/subs".into(), terms_sig: terms.sign(plan_sk).unwrap(), terms, line: None };
     SubRecord { sub_key: public_hex(sub_sk).unwrap(), c: 0, plan, host: "aoi.example".into(), signup: None, receipt: None, first_due, agreed_at: first_due, state: "active".into(),
-        payments: vec![], needs_sync: false, plan_url: "https://aoi.example/subs/coffee-club".into(), last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: vec![], moved: vec![] }
+        payments: vec![], needs_sync: false, plan_url: "https://aoi.example/subs/coffee-club".into(), last: None, change: None, accepted: None, terms_behind: None, behind: None, end: None, past_terms: vec![], moved: vec![] }
 }
 
 #[cfg(test)]
@@ -1851,7 +1946,7 @@ mod tests {
         let t = terms_sat();
         SubRecord { sub_key: V_SUB_KEY.into(), c: 0, plan: check_plan(&plan_json(&t, "https://aoi.example/subs"), "aoi.example").unwrap(), host: "aoi.example".into(),
             signup: None, receipt: Some("r".into()), first_due: T0, agreed_at: T0, state: "active".into(), payments: vec![], needs_sync: false,
-            plan_url: "https://aoi.example/subs/coffee-club".into(), last: None, change: None, accepted: None, terms_behind: None, end: None, past_terms: vec![], moved: vec![] }
+            plan_url: "https://aoi.example/subs/coffee-club".into(), last: None, change: None, accepted: None, terms_behind: None, behind: None, end: None, past_terms: vec![], moved: vec![] }
     }
 
     #[test]
@@ -1929,7 +2024,147 @@ mod tests {
     const NEW_SERVER: &str = "https://new.example/subs/s/0123456789abcdef/coffee-club";
     fn moved_rec(ts: u64) -> MovedRecord { read_moved(&sign_moved(&PLAN_SK, "coffee-club", NEW_SERVER, &new_node(), ts).unwrap().to_string(), "coffee-club", &public_hex(&PLAN_SK).unwrap()).unwrap() }
     fn sync_view(t: &Terms, first_due: u64) -> SyncView {
-        SyncView { state: "active".into(), terms_version: t.terms_version, terms_digest: t.digest_hex(), first_due, paid: vec![], receipt: None, terms: Some((t.clone(), t.sign(&PLAN_SK).unwrap())) }
+        SyncView { state: "active".into(), terms_version: t.terms_version, terms_digest: t.digest_hex(), first_due, paid: vec![], receipt: None, terms: Some((t.clone(), t.sign(&PLAN_SK).unwrap())), own: None }
+    }
+
+
+    // ── v418 (DP 2026-12-15 "Yes"): a sync answer makes other terms the record's only with the subscriber's own signature ──
+    fn sync_with(terms: &Terms, own: Option<serde_json::Value>) -> serde_json::Value {
+        let mut v = serde_json::json!({ "state": "active", "terms_version": terms.terms_version, "terms_digest": terms.digest_hex(), "first_due": T0, "paid": [],
+            "terms": serde_json::to_value(terms).unwrap(), "terms_sig": terms.sign(&PLAN_SK).unwrap() });
+        if let Some(o) = own { v["own"] = o; }
+        v
+    }
+    fn fresh() -> Store { let mut st = Store::default(); st.add(record()).unwrap(); st }
+    fn taken(st: &Store, grace: u32) -> bool { let r = st.find(V_SUB_KEY).unwrap(); r.plan.terms.grace_days == grace && r.terms_behind.is_none() && r.behind.is_none() }
+
+    #[test]
+    fn s78_sync_terms_need_the_subscribers_own_signature() {
+        let t = terms_sat();
+        let t2 = { let mut x = t.clone(); x.terms_version = 2; x.grace_days = 10; x.price.by_payment[0].amount = "80000".into(); x };
+        let t3 = { let mut x = t2.clone(); x.terms_version = 3; x.grace_days = 12; x };
+        let acc = |sk: &[u8; 32], terms: &Terms| serde_json::json!({ "kind": "accept", "body": accept_body(sk, "coffee-club", terms, T0 + 1).unwrap() });
+        // 1. the plan key's signature alone: the record KEEPS its terms; the carried terms wait for a look; Pay waits
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, None)).unwrap(), T0 + 5).unwrap();
+        { let r = st.find(V_SUB_KEY).unwrap();
+          assert_eq!(r.plan.terms, t, "the record's terms are not replaced");
+          assert_eq!(r.plan.terms.price_for(1), Some("8000")); assert!(r.past_terms.is_empty());
+          assert_eq!(r.behind.as_ref().map(|b| (b.terms.clone(), b.seen_at)), Some((t2.clone(), T0 + 5)));
+          assert_eq!(r.terms_behind.as_deref(), Some(t2.digest_hex().as_str()));
+          assert_eq!(r.why_not_pay(T0 + 10), Some("terms_behind"));
+          let c = r.card(T0 + 10);
+          assert_eq!(c["behind"]["terms"]["terms_version"], 2); assert_eq!(c["terms"]["terms_version"], 1); assert_eq!(c["terms_behind"], true); }
+        // the same answer again: the moment it was first seen stays
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, None)).unwrap(), T0 + 99).unwrap();
+        assert_eq!(st.find(V_SUB_KEY).unwrap().behind.as_ref().unwrap().seen_at, T0 + 5);
+        // 2. something that is not this key's own signature for THESE terms does not make them the record's
+        let not_taken = |own: serde_json::Value, why: &str| {
+            let mut st = fresh();
+            st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, Some(own))).unwrap(), T0 + 5).unwrap();
+            let r = st.find(V_SUB_KEY).unwrap();
+            assert!(r.plan.terms == t && r.behind.is_some() && r.terms_behind.is_some(), "{why}");
+        };
+        not_taken(acc(&PLAN_SK, &t2), "an accept signed by another key (the merchant's own)");
+        not_taken(acc(&SUB_SK, &t3), "this key's accept of OTHER terms");
+        not_taken(acc(&SUB_SK, &t), "this key's accept of the terms it already has");
+        { let mut o = acc(&SUB_SK, &t2); o["body"]["plan_id"] = "another-plan".into(); not_taken(o, "an accept that names another plan"); }
+        { let mut o = acc(&SUB_SK, &t2); o["body"]["sub_key"] = public_hex(&PLAN_SK).unwrap().into(); not_taken(o, "an accept that names another key"); }
+        { let mut o = acc(&SUB_SK, &t2); o["body"]["ts"] = (T0 + 2).into(); not_taken(o, "an accept with a field changed after signing"); }
+        { let mut o = acc(&SUB_SK, &t2); o["kind"] = "agree".into(); not_taken(o, "an accept handed over as an agreement: other words were signed"); }
+        { let mut o = acc(&SUB_SK, &t2); o["kind"] = "sync".into(); not_taken(o, "a kind the format does not have"); }
+        { let b = sync_body(&SUB_SK, "coffee-club", T0 + 1).unwrap(); not_taken(serde_json::json!({ "kind": "accept", "body": b }), "a signed sync request is not an accept"); }
+        not_taken(serde_json::json!("yes"), "`own` that is not a record");
+        // 3. this key's own accept of these terms: they are the record's, the old ones kept
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, Some(acc(&SUB_SK, &t2)))).unwrap(), T0 + 5).unwrap();
+        assert!(taken(&st, 10)); assert_eq!(st.find(V_SUB_KEY).unwrap().past_terms.len(), 1); assert_eq!(st.find(V_SUB_KEY).unwrap().past_terms[0].terms, t);
+        // … and its own AGREEMENT to them (a subscription found again under the terms it agreed to)
+        let p2 = check_plan(&plan_json(&t2, "https://aoi.example/subs"), "aoi.example").unwrap();
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, Some(serde_json::json!({ "kind": "agree", "body": agree_body(&SUB_SK, &p2, None, T0).unwrap() })))).unwrap(), T0 + 5).unwrap();
+        assert!(taken(&st, 10));
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, Some(serde_json::json!({ "kind": "agree", "body": agree_body(&SUB_SK, &p2, Some("club-7"), T0).unwrap() })))).unwrap(), T0 + 5).unwrap();
+        assert!(taken(&st, 10), "an agreement made with a signup code");
+        // 4. the wallet user's tap
+        let mut st = fresh();
+        assert!(st.behind_use(V_SUB_KEY, T0).unwrap_err().contains("no terms are waiting"));
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, None)).unwrap(), T0 + 5).unwrap();
+        st.behind_use(V_SUB_KEY, T0 + 6).unwrap();
+        assert!(taken(&st, 10)); assert_eq!(st.find(V_SUB_KEY).unwrap().past_terms[0].until, T0 + 6);
+        assert_eq!(st.find(V_SUB_KEY).unwrap().why_not_pay(T0 + 7), None);
+        assert!(st.behind_use(V_SUB_KEY, T0 + 7).is_err(), "one tap, once");
+        // the merchant has since named OTHER terms (without carrying them): the terms kept for a look are dropped, and a tap finds none
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, None)).unwrap(), T0 + 5).unwrap();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &serde_json::json!({ "state": "active", "terms_version": 3, "terms_digest": t3.digest_hex(), "first_due": T0, "paid": [] })).unwrap(), T0 + 6).unwrap();
+        { let r = st.find(V_SUB_KEY).unwrap(); assert!(r.behind.is_none()); assert_eq!(r.terms_behind.as_deref(), Some(t3.digest_hex().as_str())); assert_eq!(r.plan.terms, t); }
+        assert!(st.behind_use(V_SUB_KEY, T0 + 7).is_err());
+        // the merchant names the terms the wallet has: nothing waits any more
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, None)).unwrap(), T0 + 8).unwrap();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t, None)).unwrap(), T0 + 9).unwrap();
+        { let r = st.find(V_SUB_KEY).unwrap(); assert!(r.behind.is_none() && r.terms_behind.is_none()); assert_eq!(r.plan.terms, t); }
+        // an ended subscription takes no terms by a tap
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &{ let mut v = sync_with(&t2, None); v["state"] = "ended".into(); v }).unwrap(), T0 + 5).unwrap();
+        assert!(st.behind_use(V_SUB_KEY, T0 + 6).unwrap_err().contains("ended")); assert_eq!(st.find(V_SUB_KEY).unwrap().plan.terms, t);
+        // terms kept for a look whose signature is not the plan key's cannot be taken by a tap (a record changed by hand)
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, None)).unwrap(), T0 + 5).unwrap();
+        st.find_mut(V_SUB_KEY).unwrap().behind.as_mut().unwrap().terms_sig = t2.sign(&SUB_SK).unwrap();
+        assert!(st.behind_use(V_SUB_KEY, T0 + 6).unwrap_err().contains("plan key")); assert_eq!(st.find(V_SUB_KEY).unwrap().plan.terms, t);
+        // a record written before v418 reads (no `behind`), and one with it reads back
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2, None)).unwrap(), T0 + 5).unwrap();
+        let text = serde_json::to_string(st.find(V_SUB_KEY).unwrap()).unwrap();
+        assert!(text.contains("\"behind\""));
+        assert_eq!(serde_json::from_str::<SubRecord>(&text).unwrap().behind.unwrap().terms, t2);
+        let old = serde_json::to_string(&record()).unwrap();
+        assert!(!old.contains("\"behind\"")); assert!(serde_json::from_str::<SubRecord>(&old).unwrap().behind.is_none());
+    }
+
+    #[test]
+    fn s78_own_signature_under_another_node() {
+        // The plan moved to another provider after this wallet accepted version 2 under the old node. The new server
+        // holds version 2 under ITS node (signed again by the plan key) and the wallet's accept of version 2 as it
+        // was signed — under the old node.
+        let t = terms_sat();                                   // version 1, the old node
+        let old_node = t.lightning.as_ref().unwrap().nodes[0].clone();
+        let new_node = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_string();
+        let other_node = hex::encode(PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[0x43; 32]).unwrap()).serialize());
+        assert!(old_node != new_node && other_node != old_node && other_node != new_node);
+        let t2_old = { let mut x = t.clone(); x.terms_version = 2; x.grace_days = 10; x };
+        let t2_new = terms_for_node(&t2_old, &new_node);
+        assert!(t2_old.digest_hex() != t2_new.digest_hex() && same_but_node(&t2_old, &t2_new));
+        let own = |nodes: serde_json::Value| serde_json::json!({ "kind": "accept", "body": accept_body(&SUB_SK, "coffee-club", &t2_old, T0 + 1).unwrap(), "nodes": nodes });
+        // the record still names the old node: the link is found from the record's own terms, no hint needed
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2_new, Some(own(serde_json::json!([]))))).unwrap(), T0 + 5).unwrap();
+        assert!(taken(&st, 10)); assert_eq!(st.find(V_SUB_KEY).unwrap().plan.terms.lightning.as_ref().unwrap().nodes, vec![new_node.clone()]);
+        // a record that never named the old node (it holds terms under a third node): the hint names it, and the
+        // subscription key's signature over the terms under that node is what counts
+        let rec3 = { let mut r = record(); r.plan.terms = terms_for_node(&t, &other_node); r.plan.terms_sig = r.plan.terms.sign(&PLAN_SK).unwrap(); r };
+        let mut st = Store::default(); st.add(rec3.clone()).unwrap();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2_new, Some(own(serde_json::json!([]))))).unwrap(), T0 + 5).unwrap();
+        assert!(st.find(V_SUB_KEY).unwrap().behind.is_some() && st.find(V_SUB_KEY).unwrap().plan.terms.terms_version == 1, "no hint, no known node: not taken");
+        let mut st = Store::default(); st.add(rec3.clone()).unwrap();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2_new, Some(own(serde_json::json!([old_node.clone()]))))).unwrap(), T0 + 5).unwrap();
+        assert!(taken(&st, 10), "the hint names the node the accept was signed under");
+        // a hint cannot stand in for the signature: the terms differ in more than the node (the price), so no node makes the digests meet
+        let t2_dear = { let mut x = t2_new.clone(); x.price.by_payment[0].amount = "80000".into(); x };
+        let mut st = fresh();
+        st.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &sync_with(&t2_dear, Some(own(serde_json::json!([old_node.clone(), new_node.clone()]))))).unwrap(), T0 + 5).unwrap();
+        { let r = st.find(V_SUB_KEY).unwrap(); assert!(r.behind.is_some() && r.plan.terms == t, "a dearer version is not the version that was accepted"); }
+        // own_holds, by itself
+        let o = read_own(&serde_json::json!({ "own": own(serde_json::json!([old_node.clone(), "not a node", 7])) })).unwrap();
+        assert_eq!(o.nodes, vec![old_node.clone()]);
+        assert!(own_holds(V_SUB_KEY, "coffee-club", &t2_new, &o, &[]));
+        assert!(own_holds(V_SUB_KEY, "coffee-club", &t2_old, &o, &[]));
+        assert!(!own_holds(V_SUB_KEY, "coffee-club", &t2_dear, &o, &[old_node.clone()]));
+        assert!(!own_holds(V_SUB_KEY, "tea-club", &t2_new, &o, &[]));
+        assert!(!own_holds(&public_hex(&PLAN_SK).unwrap(), "coffee-club", &t2_new, &o, &[]));
+        assert!(read_own(&serde_json::json!({})).is_none() && read_own(&serde_json::json!({ "own": { "kind": "accept" } })).is_none());
     }
 
     #[test]
@@ -2284,12 +2519,18 @@ mod tests {
         assert_eq!(rec.why_not_pay(T0 + 20 * 86_400), Some("terms_behind"));
         let inv2 = check(&t, 2, rec.due(2).unwrap(), T0 + 60, &good(2));
         assert!(inv2.is_err() || st.begin_payment(V_SUB_KEY, &inv2.unwrap(), T0).is_err());
-        // the plan fetched again: other terms are refused, the terms the merchant named are adopted
+        // the plan fetched again: other terms are refused; the terms the merchant named are kept FOR A LOOK (v418 — until
+        // v417 they became the record's here); the wallet user's tap makes them the record's
         assert!(st.adopt_terms(V_SUB_KEY, &plan(), T0).unwrap_err().contains("not the terms"));
         let p2 = check_plan(&plan_json(&t2, "https://aoi.example/subs"), "aoi.example").unwrap();
         st.adopt_terms(V_SUB_KEY, &p2, T0 + 9).unwrap();
         let rec = st.find(V_SUB_KEY).unwrap();
-        assert!(rec.terms_behind.is_none()); assert_eq!(rec.plan.terms.grace_days, 10); assert_eq!(rec.past_terms.len(), 1);
+        assert!(rec.terms_behind.is_some()); assert_eq!(rec.plan.terms.grace_days, 7); assert_eq!(rec.past_terms.len(), 0);
+        assert_eq!(rec.behind.as_ref().map(|b| (b.terms.grace_days, b.seen_at)), Some((10, T0 + 9)));
+        assert_eq!(rec.why_not_pay(T0 + 20 * 86_400), Some("terms_behind"));
+        st.behind_use(V_SUB_KEY, T0 + 10).unwrap();
+        let rec = st.find(V_SUB_KEY).unwrap();
+        assert!(rec.terms_behind.is_none() && rec.behind.is_none()); assert_eq!(rec.plan.terms.grace_days, 10); assert_eq!(rec.past_terms.len(), 1);
         // a sync that names the terms the wallet has changes nothing; ended is ended
         let same = read_sync(V_PLAN_KEY, &serde_json::json!({ "state": "ended", "terms_version": 2, "terms_digest": t2.digest_hex(), "first_due": T0, "paid": [] })).unwrap();
         st.apply_sync_view(V_SUB_KEY, &same, T0).unwrap();
@@ -2302,10 +2543,18 @@ mod tests {
             "terms": serde_json::to_value(terms).unwrap(), "terms_sig": terms.sign(signer).unwrap() });
         assert!(read_sync(V_PLAN_KEY, &with(&t3, &SUB_SK)).unwrap_err().contains("plan key"));
         assert!(read_sync(V_PLAN_KEY, &with(&t2, &PLAN_SK)).is_err(), "terms that are not the terms the answer names");
+        // v418: carried terms with the plan key's signature and NOTHING of this wallet's own are not the record's
         let mut st2 = Store::default(); st2.add(record()).unwrap(); st2.mark_restored();
         st2.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &with(&t3, &PLAN_SK)).unwrap(), T0 + 5).unwrap();
         let rec = st2.find(V_SUB_KEY).unwrap();
-        assert!(rec.terms_behind.is_none() && !rec.needs_sync); assert_eq!(rec.plan.terms.grace_days, 12); assert_eq!(rec.past_terms.len(), 1);
+        assert!(rec.terms_behind.is_some() && !rec.needs_sync); assert_eq!(rec.plan.terms.grace_days, 7); assert_eq!(rec.past_terms.len(), 0);
+        assert_eq!(rec.behind.as_ref().map(|b| b.terms.grace_days), Some(12));
+        // with this wallet's own signed accept of them, they are
+        let mut a3 = with(&t3, &PLAN_SK);
+        a3["own"] = serde_json::json!({ "kind": "accept", "body": accept_body(&SUB_SK, "coffee-club", &t3, T0 + 1).unwrap() });
+        st2.apply_sync_view(V_SUB_KEY, &read_sync(V_PLAN_KEY, &a3).unwrap(), T0 + 6).unwrap();
+        let rec = st2.find(V_SUB_KEY).unwrap();
+        assert!(rec.terms_behind.is_none() && rec.behind.is_none() && !rec.needs_sync); assert_eq!(rec.plan.terms.grace_days, 12); assert_eq!(rec.past_terms.len(), 1);
         assert_eq!(rec.plan.terms_sig, t3.sign(&PLAN_SK).unwrap());
     }
 
@@ -2520,6 +2769,33 @@ mod tests {
         let sv = read_sync(&plan.plan_key, &read_answer(&fx["sync"]["answer"].to_string()).unwrap()).unwrap();
         assert_eq!((sv.paid.len(), sv.paid[0].0, sv.first_due), (1, 1, t0));
         assert_eq!(sv.terms.as_ref().unwrap().0, plan.terms);
+        // v418 (format r7, sidecar 0.4.1): the answer carries THIS wallet's own signed agreement for those terms, and the
+        // wallet's own check takes it; another key's does not pass for it
+        let own = sv.own.as_ref().expect("the sidecar's sync answer carries the subscriber's own signed agreement");
+        assert_eq!(own.kind, "agree");
+        assert!(own_holds(&sub_key, &plan.plan_id, &sv.terms.as_ref().unwrap().0, own, &[]));
+        assert!(!own_holds(&public_hex(&[0x12; 32]).unwrap(), &plan.plan_id, &sv.terms.as_ref().unwrap().0, own, &[]));
+        // … and once the subscription is under the version it accepted, its own signed ACCEPT of that version
+        let sv2 = read_sync(&plan.plan_key, &read_answer(&fx["sync_accepted"]["answer"].to_string()).unwrap()).unwrap();
+        let own2 = sv2.own.as_ref().expect("the sidecar's sync answer under an accepted version carries the accept");
+        assert_eq!((own2.kind.as_str(), sv2.terms_version), ("accept", 2));
+        assert!(own_holds(&sub_key, &plan.plan_id, &sv2.terms.as_ref().unwrap().0, own2, &[]));
+        assert!(!own_holds(&sub_key, &plan.plan_id, &sv.terms.as_ref().unwrap().0, own2, &[]), "an accept of version 2 does not cover version 1");
+        // a wallet that came back holding version 1 takes version 2 from that answer with no tap — it signed for it
+        { let mut st = Store::default();
+          st.add(SubRecord { sub_key: sub_key.clone(), c: 0, plan: plan.clone(), host: pc.host.clone(), signup: None, receipt: None, first_due: t0, agreed_at: t0, state: "active".into(), payments: vec![], needs_sync: true,
+              plan_url: pc.url.clone(), last: None, change: None, accepted: None, terms_behind: None, behind: None, end: None, past_terms: vec![], moved: vec![] }).unwrap();
+          st.apply_sync_view(&sub_key, &sv2, t0 + 9).unwrap();
+          let r = st.find(&sub_key).unwrap();
+          assert!(r.plan.terms.terms_version == 2 && r.behind.is_none() && r.terms_behind.is_none() && r.past_terms.len() == 1);
+          // the same answer with `own` taken out: version 2 waits for the wallet user's look
+          let mut bare = fx["sync_accepted"]["answer"].clone(); bare.as_object_mut().unwrap().remove("own");
+          let mut st = Store::default();
+          st.add(SubRecord { sub_key: sub_key.clone(), c: 0, plan: plan.clone(), host: pc.host.clone(), signup: None, receipt: None, first_due: t0, agreed_at: t0, state: "active".into(), payments: vec![], needs_sync: true,
+              plan_url: pc.url.clone(), last: None, change: None, accepted: None, terms_behind: None, behind: None, end: None, past_terms: vec![], moved: vec![] }).unwrap();
+          st.apply_sync_view(&sub_key, &read_sync(&plan.plan_key, &read_answer(&bare.to_string()).unwrap()).unwrap(), t0 + 9).unwrap();
+          let r = st.find(&sub_key).unwrap();
+          assert!(r.plan.terms.terms_version == 1 && r.behind.as_ref().map(|b| b.terms.terms_version) == Some(2) && r.terms_behind.is_some()); }
         // a status that offers a change: the wallet's own rule allows it
         let st = read_status(&plan, &sub_key, t0, &read_answer(&fx["status"]["answer"].to_string()).unwrap()).unwrap();
         assert!(st.change_refused.is_none(), "{:?}", st.change_refused);

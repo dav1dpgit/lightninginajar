@@ -129,7 +129,19 @@
     "n": 2,
     "due": 1792592000
    },
-   "receipt": "6da30fb36dcc3914e0f5f7ffb18726a241cbbc57db3fd1748a5e7a0b7152834a5e8e751f01d75cfa584f1071dcfedf48cc794f4ba6927e821654926c98d13934"
+   "receipt": "6da30fb36dcc3914e0f5f7ffb18726a241cbbc57db3fd1748a5e7a0b7152834a5e8e751f01d75cfa584f1071dcfedf48cc794f4ba6927e821654926c98d13934",
+   "own": {
+    "kind": "agree",
+    "body": {
+     "v": 1,
+     "plan_id": "coffee-club",
+     "terms_version": 1,
+     "terms_digest": "8fdbbb5a3cb25c73b4f7b3c3e9b8637c06a8f120a985181fd8c82cda68ceb82f",
+     "sub_key": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+     "ts": 1790000000,
+     "sig": "aff91a26726b2c5cc62ae92abccee879778fee42a9bef473723133cec968e07f1c1cf3e6c7e332892f52327c8de76b792cf0256151eeeffbc4faf563cd3bf988"
+    }
+   }
   }
  },
  "status": {
@@ -236,6 +248,93 @@
   "answer": {
    "status": "OK",
    "receipt": "474395a7cb995c9ba44a29ebf89360a873167ae185ffd70d60461a8b29a06f882bd969b3c25019de5d73783ba15475c5cc92c2b28f5b74838b597be20952e585"
+  }
+ },
+ "sync_accepted": {
+  "answer": {
+   "status": "OK",
+   "state": "overdue",
+   "terms_version": 2,
+   "terms_digest": "83d050d4d2ac00eadd5c3d8554c36a04cc5a33f31a34afe0adc591b04ca8d66c",
+   "terms": {
+    "merchant_name": "Kissaten Aoi",
+    "plan_name": "Coffee club",
+    "price": {
+     "unit": "sat",
+     "by_payment": [
+      {
+       "from": 1,
+       "amount": "8000"
+      },
+      {
+       "from": 4,
+       "amount": "11000"
+      }
+     ]
+    },
+    "every": {
+     "unit": "month",
+     "count": 1
+    },
+    "first_payment": {
+     "rule": "on_agree"
+    },
+    "payments": 12,
+    "price_kept_through": 3,
+    "grace_days": 7,
+    "ending": {
+     "refund": "unused_time"
+    },
+    "change_notice_days": 30,
+    "terms_version": 2,
+    "pay_by": [
+     "lightning"
+    ],
+    "lightning": {
+     "nodes": [
+      "0324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c"
+     ]
+    }
+   },
+   "terms_sig": "6d0af4eb0dff2b6c6ff6b4a55905fa4d82482ff18527deb8a79f987981c957715e42f16e9cb3881c7951f841d81bc62b81cd4c03eb86cbbb49e70a0484b303d0",
+   "first_due": 1790000000,
+   "paid": [
+    {
+     "n": 1,
+     "at": 1790000055,
+     "payment_hash": "4dfed5abfe761b5b6850c41722e8313f2cbfeb80c54902fe1314b38431ec45be",
+     "txid": null
+    },
+    {
+     "n": 2,
+     "at": 1792505600,
+     "payment_hash": "4dad097bed42ba79f712ed412c64d865ef756a0d9c9ad93ecddfbaede6ffd228",
+     "txid": null
+    },
+    {
+     "n": 3,
+     "at": 1795270400,
+     "payment_hash": "8e01247dd1fcecf1bc7be462c1fbff0a6e7d2e3f72f3661c504c39fd167dc60a",
+     "txid": null
+    }
+   ],
+   "next": {
+    "n": 4,
+    "due": 1797862400
+   },
+   "receipt": "6da30fb36dcc3914e0f5f7ffb18726a241cbbc57db3fd1748a5e7a0b7152834a5e8e751f01d75cfa584f1071dcfedf48cc794f4ba6927e821654926c98d13934",
+   "own": {
+    "kind": "accept",
+    "body": {
+     "v": 1,
+     "plan_id": "coffee-club",
+     "sub_key": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+     "terms_version": 2,
+     "terms_digest": "83d050d4d2ac00eadd5c3d8554c36a04cc5a33f31a34afe0adc591b04ca8d66c",
+     "ts": 1790000050,
+     "sig": "8d8716d08008313100a33d99d330828a6281415945bb572a768b472e992c60ba2a7d02a64c2658f9eab6766e2a2147c15ef03b548753c766d0bb3ab1aea53d74"
+    }
+   }
   }
  },
  "end": {

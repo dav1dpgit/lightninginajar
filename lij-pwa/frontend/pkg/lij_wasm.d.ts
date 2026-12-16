@@ -1423,6 +1423,11 @@ export class LijWalletHandle {
      */
     subs_agree_done(code: string, plan_json: string, c: number, answer_json: string): string;
     /**
+     * v418: THE WALLET USER'S TAP on terms the merchant holds this subscription under and this wallet could not show
+     * it had signed for (the card's `behind`): they become the record's terms. Answers the card.
+     */
+    subs_behind_use(sub_key: string): string;
+    /**
      * A "closed" record of the plan key, found when the plan server does not answer: the subscription has ended.
      */
     subs_closed_take(sub_key: string, record_json: string): string;
@@ -2266,6 +2271,7 @@ export interface InitOutput {
     readonly lijwallethandle_subs_adopt_terms: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_agree_body: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly lijwallethandle_subs_agree_done: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly lijwallethandle_subs_behind_use: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_subs_closed_take: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly lijwallethandle_subs_code: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_subs_end_again: (a: number, b: number, c: number) => [number, number, number, number];
@@ -2364,8 +2370,8 @@ export interface InitOutput {
     readonly wasm_bindgen__convert__closures_____invoke__h4e6bce1ec0492195: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_338: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_340: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
