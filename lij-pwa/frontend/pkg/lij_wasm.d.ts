@@ -847,6 +847,10 @@ export class LijWalletHandle {
      */
     nwc_end(id: number, reason: string): string;
     /**
+     * The NWC fee cap, for the wallet user's information: {"floor_sats","percent"} (nwc::fee_cap_msat's two numbers).
+     */
+    nwc_fee_cap(): string;
+    /**
      * Drop an ended connection's row from the list.
      */
     nwc_forget(id: number): void;
@@ -855,6 +859,57 @@ export class LijWalletHandle {
      * the relay lost it).
      */
     nwc_info_event(id: number): string;
+    /**
+     * Dismiss — the wallet user's tap on the row of a zap that was not paid or expired.
+     */
+    nwc_instant_dismiss(request_id: string): void;
+    /**
+     * The held zaps that may be paid now, oldest first — each with its invoice, for the wallet's one send. A zap past
+     * its time or over a limit changes state here and is not handed out. The fee cap of each one is noted.
+     */
+    nwc_instant_next(): string;
+    /**
+     * The provider has been told how this zap ended (lijox.nwc_instant_done answered).
+     */
+    nwc_instant_reported(request_id: string): void;
+    /**
+     * How a held zap's payment ended. `req`: {"request_id","paid": bool,"why"?: "fee:<fee>:<cap>" | "failed" | …}.
+     */
+    nwc_instant_result(req: string): string;
+    /**
+     * Retry — the wallet user's tap on a zap that was not paid.
+     */
+    nwc_instant_retry(request_id: string): void;
+    /**
+     * What the page draws and still has to tell: {"instant_on","off_pending","rows":[{request_id, conn_id, app,
+     * amount_msat, payment_hash, state, why, taken_ms, until_s, can_retry}], "unreported":[[request_id, outcome]…]}.
+     * Rows are the zaps that are not paid: waiting, not paid, expired. No invoice is in it.
+     */
+    nwc_instant_rows(): string;
+    /**
+     * The wallet user's choice "Let my provider answer zaps for me". `provider_pubkey`: the provider in use — noted
+     * when the choice is turned Off, until that provider has been told (nwc_instant_sync).
+     */
+    nwc_instant_set_choice(on: boolean, provider_pubkey: string): string;
+    /**
+     * "Answer at once" for one connection.
+     */
+    nwc_instant_set_conn(id: number, on: boolean): string;
+    /**
+     * THE KEYS' MESSAGE, built, encrypted and sent by the engine itself, to the provider IN USE, inside the Lightning
+     * connection (lijox_inside: never a web request; `None` = that provider does not serve the method). It asks the
+     * provider's memory key, encrypts { on, conns, limits, ts } to it (NIP-44 v2, a one-time key), and sends
+     * lijox.nwc_instant_set — once more with a fresh key when the provider answers stale_key (it restarted).
+     * → {"ok","offered","held","push","sent"} — `offered` false: the provider does not offer it (its switch is off,
+     * its box did not pass its own check, or its release has no such method); null: not known (not reached).
+     * NO KEY IS IN THE ANSWER, IN A LOG LINE OR ANYWHERE THE PAGE CAN READ.
+     */
+    nwc_instant_sync(timeout_ms: number): Promise<any>;
+    /**
+     * A zap the provider answered is taken over. `req`: {"event": <the request event>, "until_s": <the provider's
+     * hold ends>}. Opened whatever its age, kept before this returns. → the held zap WITHOUT its invoice.
+     */
+    nwc_instant_take(req: string): string;
     /**
      * The connections and limits, for Dials → NWC. JSON {"conns":[{id,name,service_pk,
      * client_pk,relay,created_ms,expires_ms,last_used_ms,ended}], "limits":{…},
@@ -2180,8 +2235,19 @@ export interface InitOutput {
     readonly lijwallethandle_nwc_add: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_nwc_auth_event: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly lijwallethandle_nwc_end: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly lijwallethandle_nwc_fee_cap: (a: number) => [number, number];
     readonly lijwallethandle_nwc_forget: (a: number, b: number) => [number, number];
     readonly lijwallethandle_nwc_info_event: (a: number, b: number) => [number, number, number, number];
+    readonly lijwallethandle_nwc_instant_dismiss: (a: number, b: number, c: number) => [number, number];
+    readonly lijwallethandle_nwc_instant_next: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_nwc_instant_reported: (a: number, b: number, c: number) => [number, number];
+    readonly lijwallethandle_nwc_instant_result: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_nwc_instant_retry: (a: number, b: number, c: number) => [number, number];
+    readonly lijwallethandle_nwc_instant_rows: (a: number) => [number, number, number, number];
+    readonly lijwallethandle_nwc_instant_set_choice: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly lijwallethandle_nwc_instant_set_conn: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lijwallethandle_nwc_instant_sync: (a: number, b: number) => any;
+    readonly lijwallethandle_nwc_instant_take: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_nwc_list: (a: number) => [number, number, number, number];
     readonly lijwallethandle_nwc_open: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lijwallethandle_nwc_record_paid: (a: number, b: number, c: number) => [number, number, number, number];
@@ -2370,8 +2436,8 @@ export interface InitOutput {
     readonly wasm_bindgen__convert__closures_____invoke__h4e6bce1ec0492195: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_340: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_350: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_351: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

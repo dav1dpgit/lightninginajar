@@ -3020,6 +3020,22 @@ export class LijWalletHandle {
         }
     }
     /**
+     * The NWC fee cap, for the wallet user's information: {"floor_sats","percent"} (nwc::fee_cap_msat's two numbers).
+     * @returns {string}
+     */
+    nwc_fee_cap() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.lijwallethandle_nwc_fee_cap(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * Drop an ended connection's row from the list.
      * @param {number} id
      */
@@ -3051,6 +3067,206 @@ export class LijWalletHandle {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Dismiss — the wallet user's tap on the row of a zap that was not paid or expired.
+     * @param {string} request_id
+     */
+    nwc_instant_dismiss(request_id) {
+        const ptr0 = passStringToWasm0(request_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_nwc_instant_dismiss(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * The held zaps that may be paid now, oldest first — each with its invoice, for the wallet's one send. A zap past
+     * its time or over a limit changes state here and is not handed out. The fee cap of each one is noted.
+     * @returns {string}
+     */
+    nwc_instant_next() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_nwc_instant_next(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The provider has been told how this zap ended (lijox.nwc_instant_done answered).
+     * @param {string} request_id
+     */
+    nwc_instant_reported(request_id) {
+        const ptr0 = passStringToWasm0(request_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_nwc_instant_reported(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * How a held zap's payment ended. `req`: {"request_id","paid": bool,"why"?: "fee:<fee>:<cap>" | "failed" | …}.
+     * @param {string} req
+     * @returns {string}
+     */
+    nwc_instant_result(req) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(req, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_nwc_instant_result(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Retry — the wallet user's tap on a zap that was not paid.
+     * @param {string} request_id
+     */
+    nwc_instant_retry(request_id) {
+        const ptr0 = passStringToWasm0(request_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lijwallethandle_nwc_instant_retry(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * What the page draws and still has to tell: {"instant_on","off_pending","rows":[{request_id, conn_id, app,
+     * amount_msat, payment_hash, state, why, taken_ms, until_s, can_retry}], "unreported":[[request_id, outcome]…]}.
+     * Rows are the zaps that are not paid: waiting, not paid, expired. No invoice is in it.
+     * @returns {string}
+     */
+    nwc_instant_rows() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_nwc_instant_rows(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The wallet user's choice "Let my provider answer zaps for me". `provider_pubkey`: the provider in use — noted
+     * when the choice is turned Off, until that provider has been told (nwc_instant_sync).
+     * @param {boolean} on
+     * @param {string} provider_pubkey
+     * @returns {string}
+     */
+    nwc_instant_set_choice(on, provider_pubkey) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(provider_pubkey, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_nwc_instant_set_choice(this.__wbg_ptr, on, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * "Answer at once" for one connection.
+     * @param {number} id
+     * @param {boolean} on
+     * @returns {string}
+     */
+    nwc_instant_set_conn(id, on) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.lijwallethandle_nwc_instant_set_conn(this.__wbg_ptr, id, on);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * THE KEYS' MESSAGE, built, encrypted and sent by the engine itself, to the provider IN USE, inside the Lightning
+     * connection (lijox_inside: never a web request; `None` = that provider does not serve the method). It asks the
+     * provider's memory key, encrypts { on, conns, limits, ts } to it (NIP-44 v2, a one-time key), and sends
+     * lijox.nwc_instant_set — once more with a fresh key when the provider answers stale_key (it restarted).
+     * → {"ok","offered","held","push","sent"} — `offered` false: the provider does not offer it (its switch is off,
+     * its box did not pass its own check, or its release has no such method); null: not known (not reached).
+     * NO KEY IS IN THE ANSWER, IN A LOG LINE OR ANYWHERE THE PAGE CAN READ.
+     * @param {number} timeout_ms
+     * @returns {Promise<any>}
+     */
+    nwc_instant_sync(timeout_ms) {
+        const ret = wasm.lijwallethandle_nwc_instant_sync(this.__wbg_ptr, timeout_ms);
+        return ret;
+    }
+    /**
+     * A zap the provider answered is taken over. `req`: {"event": <the request event>, "until_s": <the provider's
+     * hold ends>}. Opened whatever its age, kept before this returns. → the held zap WITHOUT its invoice.
+     * @param {string} req
+     * @returns {string}
+     */
+    nwc_instant_take(req) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(req, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lijwallethandle_nwc_instant_take(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
     }
     /**
@@ -7675,7 +7891,7 @@ function __wbg_get_imports() {
             console.warn(arg0, arg1, arg2, arg3);
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2901, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 2908, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed);
             return ret;
         },
@@ -7686,16 +7902,16 @@ function __wbg_get_imports() {
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("ErrorEvent")], shim_idx: 16, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_350);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 16, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_340);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_351);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2547, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2554, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h3ad6878d23cf0c0f);
             return ret;
         },
@@ -7738,12 +7954,12 @@ function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4(arg0, arg
     wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_339(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_350(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_350(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_340(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_340(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_351(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h262c0f6ca36cf3f4_351(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__hd7c589fa23e48fed(arg0, arg1, arg2) {

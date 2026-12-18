@@ -7901,6 +7901,15 @@ impl LijNode {
         // v353 (§3a): the payment hash rides the ask, so the provider can remember which routes it handed out for it
         // and later accept only a routing report that names pairs on those routes (an older adapter ignores the field)
         body_map.insert("payment_hash".to_string(), serde_json::Value::String(hex::encode(payment_hash.0)));
+        // v419 (S78 Thu 2026-12-17, DP on Q4 "Agreed" — docs/design/nwc/nwc-instant-ok-r6.md, C5): THE NWC FEE CAP IS
+        // NAMED TO THE PROVIDER. A payment a Nostr app asked for is known to the engine by its payment hash (nwc.rs,
+        // the fee-cap list); for such a payment the request names `fee_limit_sat` — the whole payment's cap, rounded
+        // up to a sat, also on each shard's request. The provider hands it to LND and refuses to hand out a dearer
+        // route (adapter 0.155.0). NO ENTRY FOR THE HASH — EVERY OTHER SEND — AND THIS LINE ADDS NOTHING: the request
+        // is built as it always was.
+        if let Some(cap_msat) = crate::nwc::fee_cap_for(&hex::encode(payment_hash.0), crate::tier2_wallet::now_ms()) {
+            body_map.insert("fee_limit_sat".to_string(), serde_json::Value::from((cap_msat + 999) / 1000));
+        }
         let request_body = serde_json::Value::Object(body_map).to_string();
 
         log::info!("Phase10b: POST {} with {} route_hint(s), {} excluded pair(s), {} ignored node(s)",
@@ -8016,6 +8025,17 @@ impl LijNode {
             };
         }
 
+        // v419: THE NWC FEE CAP AT PAY TIME (C5). Only for a payment whose hash is on the engine's fee-cap list; for
+        // every other send `nwc_cap` is None and nothing below reads it.
+        let nwc_cap: Option<u64> = crate::nwc::fee_cap_for(&hex::encode(prep.payment_hash.0), crate::tier2_wallet::now_ms());
+        if let Some(cap) = nwc_cap {
+            // the provider answered with no route (LND found none inside the named limit, or the provider refused a
+            // dearer one): nothing is sent, and it is said as the cap's refusal — the send ends here
+            if crate::nwc::route_answer_is_empty(response_text) {
+                log::warn!("Phase10b (v419): NOT SENT — no route inside the NWC fee cap of {} msat", cap);
+                return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(crate::nwc::no_route_in_cap_code(cap)) });
+            }
+        }
         let mut route = parse_lnd_route_response(response_text, prep.final_cltv_delta)?;
         // v371 (S68 Thu 2026-11-12, DP's test: MAX from a wallet on one provider to an address on another — "the
         // recipient's wallet declined it"; the receiving provider's journal: "minted hold invoice 4493506 msat", never
@@ -8123,6 +8143,16 @@ impl LijNode {
                 path.hops.len(),
                 path.hops.iter().map(|h| h.fee_msat).sum::<u64>()
             );
+        }
+
+        // v419: the route's WHOLE fee — every hop's fee, the provider's own hop (just put in front) included, all but
+        // the amount delivered — against the cap. Above it nothing is handed to the library.
+        if let Some(cap) = nwc_cap {
+            let fees: Vec<Vec<u64>> = route.paths.iter().map(|p| p.hops.iter().map(|h| h.fee_msat).collect()).collect();
+            if let Some(fee) = crate::nwc::route_fee_over_cap(&fees, cap) {
+                log::warn!("Phase10b (v419): NOT SENT — the route's fee of {} msat is above the NWC fee cap of {} msat", fee, cap);
+                return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(crate::nwc::fee_over_cap_code(fee, cap)) });
+            }
         }
 
         // BOLT 12 Step 1: an offer's invoice — the hidden end goes on now, directly before the route is handed to the
@@ -8519,6 +8549,16 @@ impl LijNode {
                 log::warn!("MPP: NOT SENT — {} of {} part(s) cannot leave the wallet: {:?}", stops.len(), needs.len(), stops);
                 return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None,
                     error: Some(mpp_stop_words(&stops).to_string()) });
+            }
+        }
+        // v419: THE NWC FEE CAP, for a payment in shards — the fees of every shard's route together, against the one
+        // cap of the whole payment. Nothing has been handed to the library at this point. No entry for the hash (every
+        // other send): nothing is compared.
+        if let Some(cap) = crate::nwc::fee_cap_for(&hex::encode(payment_hash.0), crate::tier2_wallet::now_ms()) {
+            let fees: Vec<Vec<u64>> = paths.iter().map(|p| p.hops.iter().map(|h| h.fee_msat).collect()).collect();
+            if let Some(fee) = crate::nwc::route_fee_over_cap(&fees, cap) {
+                log::warn!("MPP (v419): NOT SENT — the routes' fees of {} msat together are above the NWC fee cap of {} msat", fee, cap);
+                return Ok(PaymentResult { success: false, preimage: None, fee_sats: None, fee_msat: None, error: Some(crate::nwc::fee_over_cap_code(fee, cap)) });
             }
         }
         // v413 (BOLT 12 Step 3): a payment that is held at the provider is ONE payment over one path — never shards

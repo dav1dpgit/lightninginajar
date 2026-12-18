@@ -159,7 +159,8 @@ pub fn lij_init() {
 /// (an incremental build that skipped WASM regen). Bump on every WASM rebuild.
 #[wasm_bindgen]
 pub fn wasm_build_version() -> String {
-    "phase11-v418".to_string()  // v418 (S78 Tue 2026-12-15, DP 13:21 "2. Yes" to "the wallet keeps the old terms unless the sync carries the subscriber's own signed accept"): A SYNC ANSWER NO LONGER MAKES OTHER TERMS A SUBSCRIPTION'S TERMS ON THE PLAN KEY'S SIGNATURE ALONE. FOUND by reading in v417's build (apply_sync_view, since format round 3; adopt_terms before it): terms this wallet did not hold, carried by a sync answer and signed by the plan key, replaced the record's terms at once — terms nobody accepted could arrive with no Accept step. NOW (subscriptions.rs): the answer may carry `own`, the subscriber's own signed agreement or accept for those terms as the merchant took it (read_own, OwnSigned); own_holds checks plan, key, version, that the digest signed is the digest of the carried terms or of the same terms under another node that is paid (a plan that moved), and the subscription key's signature — only then are the terms the record's. Without it the record keeps its terms, the carried terms are kept beside them (SubRecord.behind, the card's `behind`), Pay waits (terms_behind) and the wallet user's tap decides (Store::behind_use, export subs_behind_use). adopt_terms (a plan fetched again) brings terms for that look too and no longer replaces. take_moved is unchanged (a provider-only change is followed with the plan key's "moved" record). Tests: s78_sync_terms_need_the_subscribers_own_signature, s78_own_signature_under_another_node, the older s71 test brought up. No change to any payment path, to the node, or to the on-chain wallet.
+    "phase11-v419".to_string()  // v419 (S78 Thu 2026-12-17, DP's rulings of that day on docs/design/nwc/nwc-instant-ok-r2 … r6.md; his word "Go. Build and get it done here."): NWC — THE PROVIDER ANSWERS A ZAP AT ONCE, THE WALLET'S HALF, AND THE NWC FEE CAP. (1) The store gains the wallet user's choice, "Answer at once" for a connection, and the zaps the provider answered and this wallet took over (held): taken whatever their age, handed out to be paid inside the wallet's own limits, their end kept with its reason; a change of provider closes each one not paid as "not paid" (switched) and turns the choice Off. (2) The keys' message (lijox.nwc_instant_set) is built, encrypted (NIP-44 v2, a one-time key, to the provider's memory key) and sent by the engine itself inside the Lightning connection; a service secret leaves the store in that message alone, and never crosses to the page. (3) THE NWC FEE CAP — the larger of 10 sats and 1% of the amount — for every payment a Nostr app asked for: the engine knows such a payment by its payment hash (noted when the request is opened or the held zap handed out); the route request then names fee_limit_sat, and a route whose whole fee (the provider's own hop included, every shard together) is above the cap is not handed to the Lightning library — the send ends at once, not paid (nwc_fee_over_cap / nwc_no_route_in_cap). THE ONE CHANGE TO THE SEND PATH: with no entry for a payment's hash — every send that is not an NWC payment — the route request is built as before and nothing is compared. New calls: nwc_fee_cap, nwc_instant_set_choice / _set_conn / _sync / _take / _next / _result / _reported / _retry / _dismiss / _rows; nwc_list says instant_on and each connection's instant. open_request is not changed.
+    // "phase11-v418".to_string()  // v418 (S78 Tue 2026-12-15, DP 13:21 "2. Yes" to "the wallet keeps the old terms unless the sync carries the subscriber's own signed accept"): A SYNC ANSWER NO LONGER MAKES OTHER TERMS A SUBSCRIPTION'S TERMS ON THE PLAN KEY'S SIGNATURE ALONE. FOUND by reading in v417's build (apply_sync_view, since format round 3; adopt_terms before it): terms this wallet did not hold, carried by a sync answer and signed by the plan key, replaced the record's terms at once — terms nobody accepted could arrive with no Accept step. NOW (subscriptions.rs): the answer may carry `own`, the subscriber's own signed agreement or accept for those terms as the merchant took it (read_own, OwnSigned); own_holds checks plan, key, version, that the digest signed is the digest of the carried terms or of the same terms under another node that is paid (a plan that moved), and the subscription key's signature — only then are the terms the record's. Without it the record keeps its terms, the carried terms are kept beside them (SubRecord.behind, the card's `behind`), Pay waits (terms_behind) and the wallet user's tap decides (Store::behind_use, export subs_behind_use). adopt_terms (a plan fetched again) brings terms for that look too and no longer replaces. take_moved is unchanged (a provider-only change is followed with the plan key's "moved" record). Tests: s78_sync_terms_need_the_subscribers_own_signature, s78_own_signature_under_another_node, the older s71 test brought up. No change to any payment path, to the node, or to the on-chain wallet.
     // "phase11-v417".to_string()  // v417 (S78 Tue 2026-12-15, DP 06:04 "On your six positions, agreed with all six. Go." — F4 of balance-transfer-r6/r9, format round 6 of LIJOX Subscriptions: a seller's plans move to another provider (every version signed again for the new node, the "moved" record, the carried entries; the phone now keeps each subscriber's signed agreement), a subscriber's wallet follows a "moved" record only with every check, a "closed" record, the refund address after the seller ended. No change to the checks on an invoice, to the sending of a payment or to the taking of one.)
     // "phase11-v416".to_string()  // v416 (S78 Mon 2026-12-14, DP 18:35 "Do all of the LSP switch and channel close fixes in one go, F1 through F7, first. Now."; 20:02 "we did all the plans already, so carry on to the end"; his rulings of 12-12 in docs/design/balance-transfer/balance-transfer-r6.md): (1) F2 — A MOVE THAT STOPS AFTER THE OLD CHANNEL'S CLOSE WAS ASKED FOR no longer ends in this wallet's own close by force at once. The old channel is closed on this phone WITHOUT PUBLISHING (move_close_end → move_stop_begin; the wallet keeps its signed transaction and its watch), a record is written (move_close::MoveStop, lij_move_stops_v1), the page asks the old provider to close that one channel (adapter 0.153.0: its transaction pays this wallet at once, to an address of the 12 words) and says so (move_stop_asked); the engine publishes the wallet's own transaction only when nobody has closed the channel ten minutes after that request — at once when the provider did not take it — and never over a close it can see (move_stop_maintain, every 30 ticks). Only a channel whose close THIS MOVE asked for (`close_asked` on the move's record), that is shutting down and carries no payment; a channel whose close the move never asked for — or that its provider is closing to an address of the 12 words — is left as before; a released move is not touched. New exports: move_stops_json, move_stop_asked. (2) F5 — ONE NEVER-FUNDED LIST FOR JIT, MIX AND A MOVE: a pool channel dropped after its funding output was named (Mix, or the new channel of a move) goes on the list JIT keeps (pool_drop_never_funded), so its monitor leaves the kit, the balances and the sweeps and is archived at the next start; the Black start kit carries the list (`never_funded`), a merge joins the lists of every copy and no longer carries a channel only a held kit has whose funding is on it (kit_merge::merge; report `never_funded_dropped`). (3) THE ON-CHAIN SEND'S MINIMUM, FOUR FAULTS (DP 21:52 "Fix four and keep the 1-sat minimum, with the next engine release"; onchain_send::plan_send): the minimum an output carries is the destination's own (dest_min_sats: 294 sats to a bc1q… address, 330 to a taproot, P2WSH or silent-payment address, 540 to a P2SH address, 546 to a legacy address — until v415 one figure, 294, for all); it is asked of ONE recipient too (until v415 only of several: a send under it was built and no node relayed it); a Max whose remainder is EXACTLY the minimum is sent (`<=` refused it); a Max whose remainder is under the minimum says how much is left and what the minimum is (it said "nothing left to send after the fee"). The 1 sat/vB fee floor and the rounding of a rate are as they were. (4) THE FEE COUNTS THE REAL SIZE OF EACH RECIPIENT'S OUTPUT (DP 22:07 "Yes"; dest_extra_vbytes): until v415 every ordinary address counted as a 31-byte output, so a send to a taproot or P2WSH address paid for 12 bytes less than it has — 110 sats for 122 virtual bytes at the floor, 0.90 sat/vB — and a legacy or P2SH address for 3 or 1 less. A send to a bc1q… address pays what it always did. No Lightning payment path is changed.
     // "phase11-v415".to_string()  // v415 (S77 Fri 2026-12-11, DP 07:11 "Fix UX items 2,3,4,6,7,8,9,10, all in one pass. Go"): (1) "FASTER" AT A MUTUAL CLOSE SENDS THE SPEED-UP ONLY WHEN IT IS DUE (his item 3) — coop_cpfp_when_due (lij_core::node::coop_cpfp_mode, coop_fast_due): the chain is asked first whether the close has confirmed (then nothing is sent); nothing is due while no block has passed since the close was seen AND the closing transaction's own fee rate (sats per 1000 weight, rounded down) is at or above the fast rate — the wallet has a fee rate, not a likelihood, and this stands for "very likely in the next block"; a block that passes without the close, or a fast rate above the close's own, makes it due; a chain that cannot be asked sends nothing this time. coop_cpfp (Speed up in the close's details, the automatic dial) is as it was, line for line. (2) THE SYNC CALL THAT FINISHES THE ON-CHAIN HISTORY HANDS BACK AT ONCE (his item 2): it scans no silent-payment block, so the page hears "history complete" at that moment; the next call scans. Nothing stored changes shape.
@@ -3785,9 +3786,11 @@ impl LijWalletHandle {
         let conns: Vec<serde_json::Value> = s.conns.iter().map(|c| serde_json::json!({
             "id": c.id, "name": c.name, "service_pk": c.service_pk, "client_pk": c.client_pk, "relay": c.relay,
             "created_ms": c.created_ms, "expires_ms": c.expires_ms, "last_used_ms": c.last_used_ms, "ended": c.ended,
+            "instant": c.instant,   // v419: "Answer at once" for this connection
         })).collect();
         Ok(serde_json::json!({
             "conns": conns,
+            "instant_on": s.instant_on, "off_pending": s.off_pending,   // v419: the wallet user's choice, and the provider still to be told Off
             "limits": s.limits(),
             "paid_today_sats": (s.paid_today_msat(now) + 999) / 1000,
             "live": s.live(now).count(),
@@ -3867,6 +3870,11 @@ impl LijWalletHandle {
         let p = ev.tags.iter().find(|t| t.len() >= 2 && t[0] == "p").map(|t| t[1].clone()).unwrap_or_default();
         let c = s.by_service_pk(&p, now).ok_or_else(|| JsValue::from_str("nwc_open: no live connection for this request"))?;
         let opened = lij_core::nwc::open_request(&s, c, &ev, network, now / 1000).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        // v419: THE NWC FEE CAP — a pay_invoice request that is not refused is a payment a Nostr app asked for: its
+        // payment hash goes on the engine's list, so the send that pays it names the cap and holds its route to it
+        if opened.method == "pay_invoice" && opened.refusal.is_none() {
+            if let (Some(h), Some(a)) = (opened.payment_hash.as_deref(), opened.amount_msat) { lij_core::nwc::fee_cap_note(h, a, now); }
+        }
         serde_json::to_string(&opened).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
@@ -3928,7 +3936,195 @@ impl LijWalletHandle {
         let now = lij_core::tier2_wallet::now_ms();
         s.record_paid(r.conn_id, r.msat, &r.payee, &r.payment_hash, now);
         lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        lij_core::nwc::fee_cap_drop(&r.payment_hash);   // v419: the payment has its result
         Ok(serde_json::json!({ "paid_today_sats": (s.paid_today_msat(now) + 999) / 1000 }).to_string())
+    }
+
+    // ── v419 (S78 Thu 2026-12-17, DP's rulings of that day and "Go. Build and get it done here." —
+    // docs/design/nwc/nwc-instant-ok-r6.md): THE PROVIDER ANSWERS A ZAP AT ONCE — the engine's surface. The page
+    // owns the switches' look and the relay; the keys' message is built, encrypted and sent HERE and no key crosses to
+    // the page; a zap the provider answered is taken over, kept and judged here; the page pays it through the
+    // wallet's one send. ──
+
+    /// The NWC fee cap, for the wallet user's information: {"floor_sats","percent"} (nwc::fee_cap_msat's two numbers).
+    #[wasm_bindgen]
+    pub fn nwc_fee_cap(&self) -> String {
+        serde_json::json!({ "floor_sats": lij_core::nwc::FEE_CAP_FLOOR_MSAT / 1000, "percent": lij_core::nwc::FEE_CAP_PERCENT }).to_string()
+    }
+
+    /// The wallet user's choice "Let my provider answer zaps for me". `provider_pubkey`: the provider in use — noted
+    /// when the choice is turned Off, until that provider has been told (nwc_instant_sync).
+    #[wasm_bindgen]
+    pub fn nwc_instant_set_choice(&self, on: bool, provider_pubkey: &str) -> Result<String, JsValue> {
+        let (root_key, _i, _n) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        s.set_instant_choice(on, provider_pubkey);
+        lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        log::info!("[nwc] answer at once: the wallet's choice is {}", if on { "On" } else { "Off" });
+        Ok(serde_json::json!({ "instant_on": s.instant_on, "off_pending": s.off_pending }).to_string())
+    }
+
+    /// "Answer at once" for one connection.
+    #[wasm_bindgen]
+    pub fn nwc_instant_set_conn(&self, id: u32, on: bool) -> Result<String, JsValue> {
+        let (root_key, _i, _n) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        s.set_instant_conn(id, on).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(serde_json::json!({ "id": id, "instant": on }).to_string())
+    }
+
+    /// THE KEYS' MESSAGE, built, encrypted and sent by the engine itself, to the provider IN USE, inside the Lightning
+    /// connection (lijox_inside: never a web request; `None` = that provider does not serve the method). It asks the
+    /// provider's memory key, encrypts { on, conns, limits, ts } to it (NIP-44 v2, a one-time key), and sends
+    /// lijox.nwc_instant_set — once more with a fresh key when the provider answers stale_key (it restarted).
+    /// → {"ok","offered","held","push","sent"} — `offered` false: the provider does not offer it (its switch is off,
+    /// its box did not pass its own check, or its release has no such method); null: not known (not reached).
+    /// NO KEY IS IN THE ANSWER, IN A LOG LINE OR ANYWHERE THE PAGE CAN READ.
+    #[wasm_bindgen]
+    pub fn nwc_instant_sync(&self, timeout_ms: u32) -> js_sys::Promise {
+        let inner = self.inner.clone();
+        timed_promise("nwc_instant_sync", async move {
+            let wait = (timeout_ms as u64).clamp(1_000, 60_000);
+            let say = |v: serde_json::Value| -> Result<JsValue, JsValue> { Ok(JsValue::from_str(&v.to_string())) };
+            let refused = |m: String| -> serde_json::Value {
+                if m.contains("nwc_instant_off") || m.contains("unknown method") { serde_json::json!({ "ok": false, "offered": false, "why": "off" }) }
+                else { serde_json::json!({ "ok": false, "offered": serde_json::Value::Null, "error": m }) }
+            };
+            for round in 0..2u8 {
+                let key_text = match lijox_inside(&inner, "lijox.nwc_instant_key", "{}", wait).await {
+                    None => return say(serde_json::json!({ "ok": false, "offered": false, "why": "not_served" })),
+                    Some(Err(e)) => return say(refused(e.to_string())),
+                    Some(Ok(t)) => t,
+                };
+                let key = serde_json::from_str::<serde_json::Value>(&key_text).ok().and_then(|v| v.get("key").and_then(|k| k.as_str()).map(|s| s.to_string())).unwrap_or_default();
+                if key.len() != 64 { return say(serde_json::json!({ "ok": false, "offered": serde_json::Value::Null, "error": "the provider's key is not a key" })); }
+                let (params, sent) = {
+                    let (root_key, _i, _n) = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+                    let storage = t2_storage(&root_key);
+                    let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+                    let now = lij_core::tier2_wallet::now_ms();
+                    s.expire(now);
+                    lij_core::nwc::instant_set_params(&s, &key, now).map_err(|e| JsValue::from_str(&e.to_string()))?
+                };
+                match lijox_inside(&inner, "lijox.nwc_instant_set", &params.to_string(), wait).await {
+                    None => return say(serde_json::json!({ "ok": false, "offered": false, "why": "not_served" })),
+                    Some(Err(e)) => {
+                        let m = e.to_string();
+                        if m.contains("stale_key") && round == 0 { continue; }
+                        return say(refused(m));
+                    }
+                    Some(Ok(t)) => {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_else(|_| serde_json::json!({}));
+                        let held = v.get("held").and_then(|h| h.as_u64()).unwrap_or(0);
+                        let push = v.get("push").and_then(|p| p.as_bool()).unwrap_or(false);
+                        if sent == 0 {   // the provider has been told Off (or that nothing is switched on): nothing is pending
+                            let (root_key, _i, _n) = inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+                            let storage = t2_storage(&root_key);
+                            let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+                            if s.off_pending.is_some() { s.off_pending = None; let _ = lij_core::nwc::save(storage.as_ref(), &s); }
+                        }
+                        log::info!("[nwc] answer at once: the provider holds {} key(s) of this wallet", held);
+                        return say(serde_json::json!({ "ok": true, "offered": true, "held": held, "push": push, "sent": sent }));
+                    }
+                }
+            }
+            say(serde_json::json!({ "ok": false, "offered": serde_json::Value::Null, "error": "stale_key" }))
+        })
+    }
+
+    /// A zap the provider answered is taken over. `req`: {"event": <the request event>, "until_s": <the provider's
+    /// hold ends>}. Opened whatever its age, kept before this returns. → the held zap WITHOUT its invoice.
+    #[wasm_bindgen]
+    pub fn nwc_instant_take(&self, req: &str) -> Result<String, JsValue> {
+        #[derive(serde::Deserialize)]
+        struct Req { event: lij_core::nwc::Event, until_s: u64 }
+        let r: Req = serde_json::from_str(req).map_err(|e| JsValue::from_str(&format!("nwc_instant_take: bad request: {e}")))?;
+        let (root_key, _i, network) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let now = lij_core::tier2_wallet::now_ms();
+        let p = r.event.tags.iter().find(|t| t.len() >= 2 && t[0] == "p").map(|t| t[1].clone()).unwrap_or_default();
+        let c = s.by_service_pk(&p, now).cloned().ok_or_else(|| JsValue::from_str("nwc_instant_take: no live connection for this request"))?;
+        let z = s.take(&c, &r.event, network, now, r.until_s).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(serde_json::json!({ "request_id": z.request_id, "conn_id": z.conn_id, "app": z.app, "amount_msat": z.amount_msat, "state": z.state, "until_s": z.until_s }).to_string())
+    }
+
+    /// The held zaps that may be paid now, oldest first — each with its invoice, for the wallet's one send. A zap past
+    /// its time or over a limit changes state here and is not handed out. The fee cap of each one is noted.
+    #[wasm_bindgen]
+    pub fn nwc_instant_next(&self) -> Result<String, JsValue> {
+        let (root_key, _i, _n) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let before = s.held.clone();
+        let out = s.instant_next(lij_core::tier2_wallet::now_ms());
+        if s.held != before { lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))?; }
+        serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// How a held zap's payment ended. `req`: {"request_id","paid": bool,"why"?: "fee:<fee>:<cap>" | "failed" | …}.
+    #[wasm_bindgen]
+    pub fn nwc_instant_result(&self, req: &str) -> Result<String, JsValue> {
+        #[derive(serde::Deserialize)]
+        struct Req { request_id: String, paid: bool, #[serde(default)] why: Option<String> }
+        let r: Req = serde_json::from_str(req).map_err(|e| JsValue::from_str(&format!("nwc_instant_result: bad request: {e}")))?;
+        let (root_key, _i, _n) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let z = s.instant_result(&r.request_id, r.paid, r.why.map(|w| w.chars().take(80).collect()), lij_core::tier2_wallet::now_ms()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(serde_json::json!({ "request_id": z.request_id, "state": z.state, "why": z.why }).to_string())
+    }
+
+    /// The provider has been told how this zap ended (lijox.nwc_instant_done answered).
+    #[wasm_bindgen]
+    pub fn nwc_instant_reported(&self, request_id: &str) -> Result<(), JsValue> {
+        let (root_key, _i, _n) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        s.instant_reported(request_id);
+        lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Retry — the wallet user's tap on a zap that was not paid.
+    #[wasm_bindgen]
+    pub fn nwc_instant_retry(&self, request_id: &str) -> Result<(), JsValue> {
+        let (root_key, _i, _n) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        s.instant_retry(request_id, lij_core::tier2_wallet::now_ms()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Dismiss — the wallet user's tap on the row of a zap that was not paid or expired.
+    #[wasm_bindgen]
+    pub fn nwc_instant_dismiss(&self, request_id: &str) -> Result<(), JsValue> {
+        let (root_key, _i, _n) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        s.instant_dismiss(request_id);
+        lij_core::nwc::save(storage.as_ref(), &s).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// What the page draws and still has to tell: {"instant_on","off_pending","rows":[{request_id, conn_id, app,
+    /// amount_msat, payment_hash, state, why, taken_ms, until_s, can_retry}], "unreported":[[request_id, outcome]…]}.
+    /// Rows are the zaps that are not paid: waiting, not paid, expired. No invoice is in it.
+    #[wasm_bindgen]
+    pub fn nwc_instant_rows(&self) -> Result<String, JsValue> {
+        let (root_key, _i, _n) = self.inner.lock().map_err(|e| JsValue::from_str(&format!("Lock error: {e}")))?.onchain_handles();
+        let storage = t2_storage(&root_key);
+        let mut s = lij_core::nwc::load(storage.as_ref()).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let now = lij_core::tier2_wallet::now_ms();
+        if s.instant_expire(now) > 0 { let _ = lij_core::nwc::save(storage.as_ref(), &s); }
+        let rows: Vec<serde_json::Value> = s.held.iter().filter(|z| z.state != lij_core::nwc::ZAP_PAID).map(|z| serde_json::json!({
+            "request_id": z.request_id, "conn_id": z.conn_id, "app": z.app, "amount_msat": z.amount_msat, "payment_hash": z.payment_hash,
+            "state": z.state, "why": z.why, "taken_ms": z.taken_ms, "until_s": z.until_s, "can_retry": z.can_retry(now / 1000),
+        })).collect();
+        Ok(serde_json::json!({ "instant_on": s.instant_on, "off_pending": s.off_pending, "rows": rows, "unreported": s.instant_unreported() }).to_string())
     }
 
     // ── S71 (DP 2026-11-19 14:47 "Go on all subscription work"): LIJOX SUBSCRIPTIONS — the engine's surface ──────────
@@ -5822,6 +6018,12 @@ async fn send_loop(
                         r#"{{"phase":"sync_reject","attempt":{},"max_retries":{}}}"#,
                         attempt, max_retries
                     ));
+                    // v419: the NWC fee cap's own refusals end the send at once. Nothing went out, and another try would
+                    // ask for the same route: the number of route requests of a send does not grow because of the cap.
+                    if last_error.as_deref().map(|e| e.starts_with("nwc_fee_over_cap:") || e.starts_with("nwc_no_route_in_cap:")).unwrap_or(false) {
+                        mem.permanent = true; mem.ended_ms = js_sys::Date::now(); send_memory_put(&hash_hex, mem.clone());
+                        return Ok(payment_result_json_with_memory(&hash_hex, false, None, None, last_error));
+                    }
                     if held_async.is_some() {   // v413: one try — nothing went out, and the provider's list is cleared
                         let _ = lijox_inside(&inner, "lijox.offer_hold_cancel", &serde_json::json!({ "payment_hash": hash_hex }).to_string(), 8_000).await;
                         mem.ended_ms = js_sys::Date::now(); send_memory_put(&hash_hex, mem.clone());

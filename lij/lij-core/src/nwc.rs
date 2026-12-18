@@ -422,7 +422,9 @@ pub struct Connection {
     pub id: u32,
     /// The app's name as the user typed it (cleaned, ≤ 40 chars).
     pub name: String,
-    /// The service secret — the key that decrypts requests and signs replies. Never leaves the engine.
+    /// The service secret — the key that decrypts requests and signs replies. v419: it leaves the engine only inside
+    /// `instant_set_params` (the message of `lijox.nwc_instant_set`), encrypted to the provider's memory key, and only
+    /// while `Store::instant_on` and this connection's `instant` are set. It never crosses to the page.
     pub service_sk: String,
     /// x-only hex — the connection string's path, the `p` tag every request carries.
     pub service_pk: String,
@@ -436,6 +438,10 @@ pub struct Connection {
     /// None while live; "revoked" / "expired" / "switched" once ended (the row stays, greyed).
     #[serde(default)]
     pub ended: Option<String>,
+    /// v419: "Answer at once" for this connection — the wallet user's choice, Off until it is turned on. It does
+    /// nothing while `Store::instant_on` is off.
+    #[serde(default)]
+    pub instant: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -478,6 +484,116 @@ pub struct Store {
     pub paid: Vec<Paid>,
     #[serde(default)]
     pub next_id: u32,
+    /// v419: the wallet user's choice "Let my provider answer zaps for me" (Privacy → Provider). Off by default.
+    #[serde(default)]
+    pub instant_on: bool,
+    /// v419: zaps the provider answered "paid" and this wallet has taken over — to be paid by this wallet, or shown
+    /// as not paid / expired. A paid one leaves the list once its provider has been told.
+    #[serde(default)]
+    pub held: Vec<HeldZap>,
+    /// v419: the provider (node key, hex) that has still to be told that the choice is Off (it could not be reached).
+    #[serde(default)]
+    pub off_pending: Option<String>,
+}
+
+// ───────────────────────────────────────────────────────────────────────────────
+// v419 (S78 Thu 2026-12-17, DP's rulings of that day and "Go. Build and get it done here." —
+// docs/design/nwc/nwc-instant-ok-r6.md, section 6): THE PROVIDER ANSWERS A ZAP AT ONCE — the wallet's half.
+// ───────────────────────────────────────────────────────────────────────────────
+
+/// The NWC fee cap (DP 2026-12-17, Q4): the larger of 10 sats and 1% of the amount — for every payment a Nostr app
+/// asked for, answered at once or not. The adapter's twin is nwc-instant.js `feeCapMsat`.
+pub const FEE_CAP_FLOOR_MSAT: u64 = 10_000;
+pub const FEE_CAP_PERCENT: u64 = 1;
+pub fn fee_cap_msat(amount_msat: u64) -> u64 {
+    core::cmp::max(FEE_CAP_FLOOR_MSAT, amount_msat / 100 * FEE_CAP_PERCENT)
+}
+/// Closed zaps (not paid, expired) kept for their rows; the oldest go first.
+pub const HELD_CLOSED_MAX: usize = 50;
+/// An entry of the fee-cap list lives this long at most (a payment's result ends it sooner).
+pub const FEE_CAP_ENTRY_MS: u64 = 2 * 3600 * 1000;
+pub const FEE_CAP_ENTRIES_MAX: usize = 256;
+
+thread_local! {
+    /// THE ENGINE KNOWS AN NWC PAYMENT BY ITS PAYMENT HASH: (payment hash hex, cap in msat, noted at ms). Made when a
+    /// `pay_invoice` request is opened and not refused, and when a held zap is handed out to be paid; read where the
+    /// route request is built and where a route is handed to the Lightning library. Memory only.
+    static FEE_CAPS: std::cell::RefCell<Vec<(String, u64, u64)>> = std::cell::RefCell::new(Vec::new());
+}
+/// Note the cap for a payment of `amount_msat` on `payment_hash` (hex).
+pub fn fee_cap_note(payment_hash_hex: &str, amount_msat: u64, now_ms: u64) {
+    let h = payment_hash_hex.to_ascii_lowercase();
+    if h.len() != 64 || amount_msat == 0 { return; }
+    FEE_CAPS.with(|c| {
+        let mut v = c.borrow_mut();
+        v.retain(|(x, _, at)| x != &h && now_ms.saturating_sub(*at) < FEE_CAP_ENTRY_MS);
+        if v.len() >= FEE_CAP_ENTRIES_MAX { v.remove(0); }
+        v.push((h, fee_cap_msat(amount_msat), now_ms));
+    });
+}
+/// The cap noted for this payment hash, if any (and not older than two hours).
+pub fn fee_cap_for(payment_hash_hex: &str, now_ms: u64) -> Option<u64> {
+    let h = payment_hash_hex.to_ascii_lowercase();
+    FEE_CAPS.with(|c| c.borrow().iter().find(|(x, _, at)| x == &h && now_ms.saturating_sub(*at) < FEE_CAP_ENTRY_MS).map(|(_, cap, _)| *cap))
+}
+/// The payment has its result: its entry goes.
+pub fn fee_cap_drop(payment_hash_hex: &str) {
+    let h = payment_hash_hex.to_ascii_lowercase();
+    FEE_CAPS.with(|c| c.borrow_mut().retain(|(x, _, _)| x != &h));
+}
+/// The whole fee of a route about to be handed over, against a cap. `paths` holds, for each path (each shard), every
+/// hop's `fee_msat` as the Lightning library reads it: a hop's fee, and on the LAST hop the amount delivered. The fee
+/// is everything but the last hops' amounts — the provider's own hop included. → Some(fee) when it is above the cap.
+pub fn route_fee_over_cap(paths: &[Vec<u64>], cap_msat: u64) -> Option<u64> {
+    let fee: u64 = paths.iter().map(|hops| hops.iter().take(hops.len().saturating_sub(1)).fold(0u64, |a, f| a.saturating_add(*f))).fold(0u64, |a, f| a.saturating_add(f));
+    if fee > cap_msat { Some(fee) } else { None }
+}
+/// Does a route answer hold no route (the provider's `no_route` and `fee_over_limit` answers, or anything unreadable)?
+pub fn route_answer_is_empty(response_text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(response_text).ok()
+        .and_then(|v| v.get("routes").and_then(|r| r.as_array()).map(|a| a.is_empty()))
+        .unwrap_or(true)
+}
+/// The two refusals the fee cap makes, as the page reads them.
+pub fn fee_over_cap_code(fee_msat: u64, cap_msat: u64) -> String { format!("nwc_fee_over_cap:{fee_msat}:{cap_msat}") }
+pub fn no_route_in_cap_code(cap_msat: u64) -> String { format!("nwc_no_route_in_cap:{cap_msat}") }
+
+/// A zap the provider answered "paid" and this wallet has taken over.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldZap {
+    pub request_id: String,
+    pub conn_id: u32,
+    pub app: String,
+    pub invoice: String,
+    pub amount_msat: u64,
+    pub payee: String,
+    pub payment_hash: String,
+    pub taken_ms: u64,
+    /// The provider's hold ends here (unix s) — the invoice's expiry, capped by the provider's 60 minutes.
+    pub until_s: u64,
+    #[serde(default)]
+    pub invoice_expires_at: u64,
+    /// "waiting" (to be paid) · "paid" · "not_paid" · "expired"
+    pub state: String,
+    /// Why it was not paid: "limit" · "fee:<fee_msat>:<cap_msat>" · "failed" · "switched" (a change of provider).
+    #[serde(default)]
+    pub why: Option<String>,
+    /// The provider has been told how it ended.
+    #[serde(default)]
+    pub reported: bool,
+}
+pub const ZAP_WAITING: &str = "waiting";
+pub const ZAP_PAID: &str = "paid";
+pub const ZAP_NOT_PAID: &str = "not_paid";
+pub const ZAP_EXPIRED: &str = "expired";
+pub const WHY_SWITCHED: &str = "switched";
+
+impl HeldZap {
+    fn live_at(&self, now_secs: u64) -> bool { self.until_s > now_secs && (self.invoice_expires_at == 0 || self.invoice_expires_at > now_secs) }
+    /// May the wallet user try it again? Not after a change of provider, and only while the invoice and the hold live.
+    pub fn can_retry(&self, now_secs: u64) -> bool {
+        self.state == ZAP_NOT_PAID && self.why.as_deref() != Some(WHY_SWITCHED) && self.live_at(now_secs)
+    }
 }
 
 pub fn clean_name(name: &str) -> String {
@@ -552,6 +668,7 @@ impl Store {
             expires_ms: now_ms.saturating_add(limits.connection_days as u64 * DAY_SECS * 1000),
             last_used_ms: 0,
             ended: None,
+            instant: false,
         };
         let uri = format!(
             "nostr+walletconnect://{}?relay={}&secret={}",
@@ -612,7 +729,157 @@ impl Store {
                 n += 1;
             }
         }
+        // v419 (DP 2026-12-17, N3): A CHANGE OF PROVIDER — no held zap is paid afterwards. Each one not yet paid is
+        // closed as "not paid" with the reason "switched" (one row each, no Retry); the choice goes Off, as a new
+        // provider is a new party to trust.
+        if reason == WHY_SWITCHED {
+            for z in self.held.iter_mut() {
+                if z.state == ZAP_WAITING || (z.state == ZAP_NOT_PAID && z.why.as_deref() != Some(WHY_SWITCHED)) {
+                    z.state = ZAP_NOT_PAID.into();
+                    z.why = Some(WHY_SWITCHED.into());
+                    z.reported = false;
+                }
+            }
+            self.instant_on = false;
+            self.off_pending = None;
+            for c in self.conns.iter_mut() { c.instant = false; }
+        }
         n
+    }
+
+    // ── v419: answer at once ──
+
+    /// The wallet user's choice. Turning it off notes the provider that has still to be told.
+    pub fn set_instant_choice(&mut self, on: bool, provider_pubkey: &str) {
+        self.instant_on = on;
+        self.off_pending = if on { None } else { Some(provider_pubkey.to_ascii_lowercase()).filter(|p| !p.is_empty()) };
+    }
+    /// "Answer at once" for one live connection.
+    pub fn set_instant_conn(&mut self, id: u32, on: bool) -> LijResult<()> {
+        let c = self.conns.iter_mut().find(|c| c.id == id).ok_or_else(|| LijError::Node("NWC: no such connection".into()))?;
+        if c.ended.is_some() { return Err(LijError::Node("NWC: this connection has ended".into())); }
+        c.instant = on;
+        Ok(())
+    }
+    /// The connections whose keys go to the provider now: the choice is On, the connection is live and switched on.
+    pub fn instant_conns(&self, now_ms: u64) -> Vec<&Connection> {
+        if !self.instant_on { return Vec::new(); }
+        self.live(now_ms).filter(|c| c.instant && !c.service_sk.is_empty()).collect()
+    }
+    /// A zap the provider answered is taken over: verified as a request of connection `c`, decrypted WHATEVER ITS AGE
+    /// (the wallet's "drop requests older than" does not apply — the provider's `until_s` does), and kept. The same
+    /// request twice gives the kept one. Its limits are read when it is handed out to be paid, not here.
+    pub fn take(&mut self, c: &Connection, ev: &Event, network: bitcoin::Network, now_ms: u64, until_s: u64) -> LijResult<HeldZap> {
+        let id = ev.id.to_ascii_lowercase();
+        if let Some(z) = self.held.iter().find(|z| z.request_id == id) { return Ok(z.clone()); }
+        if ev.kind != KIND_REQUEST { return Err(LijError::Node("nwc: not a request event".into())); }
+        if !ev.pubkey.eq_ignore_ascii_case(&c.client_pk) { return Err(LijError::Node("nwc: request is not from this connection's app".into())); }
+        match tag_value(ev, "p") {
+            Some(p) if p.eq_ignore_ascii_case(&c.service_pk) => {}
+            _ => return Err(LijError::Node("nwc: request is not addressed to this connection".into())),
+        }
+        verify_event(ev)?;
+        let sk = secret_of(c)?;
+        let client = pubkey_from_hex(&c.client_pk)?;
+        let plain = if looks_nip04(&ev.content) { nip04_decrypt(&ecdh_x(&sk, &client)?, &ev.content)? } else { nip44_decrypt(&conversation_key(&sk, &client)?, &ev.content)? };
+        let body: serde_json::Value = serde_json::from_str(&plain).map_err(|_| LijError::Node("nwc: request content is not JSON".into()))?;
+        if body.get("method").and_then(|m| m.as_str()) != Some("pay_invoice") { return Err(LijError::Node("nwc: an answered request must be pay_invoice".into())); }
+        let params = body.get("params").cloned().unwrap_or(serde_json::Value::Null);
+        let invoice = params.get("invoice").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            .ok_or_else(|| LijError::Node("nwc: the request carries no invoice".into()))?;
+        let inv = lightning_invoice::Bolt11Invoice::from_str(&invoice).map_err(|e| LijError::Node(format!("nwc: the invoice does not decode: {e}")))?;
+        if inv.network() != network { return Err(LijError::Node("nwc: the invoice is for another network".into())); }
+        let amount_msat = inv.amount_milli_satoshis().or_else(|| params.get("amount").and_then(|v| v.as_u64())).filter(|a| *a > 0)
+            .ok_or_else(|| LijError::Node("nwc: the invoice names no amount".into()))?;
+        let payee = inv.payee_pub_key().copied().unwrap_or_else(|| inv.recover_payee_pub_key());
+        let invoice_expires_at = inv.duration_since_epoch().as_secs().saturating_add(inv.expiry_time().as_secs());
+        let now_secs = now_ms / 1000;
+        let mut z = HeldZap {
+            request_id: id, conn_id: c.id, app: c.name.clone(), invoice, amount_msat,
+            payee: hex::encode(payee.serialize()), payment_hash: hex::encode(inv.payment_hash().as_ref() as &[u8]),
+            taken_ms: now_ms, until_s, invoice_expires_at, state: ZAP_WAITING.into(), why: None, reported: false,
+        };
+        if !z.live_at(now_secs) { z.state = ZAP_EXPIRED.into(); }
+        self.held.push(z.clone());
+        self.trim_held();
+        Ok(z)
+    }
+    /// The held zaps that may be paid NOW, oldest first: waiting, the invoice and the hold not passed, inside the
+    /// per-payment and per-day limits (each one handed out counts toward the day for the ones after it). A zap past
+    /// its time becomes "expired"; one over a limit "not paid" (limit). The fee cap of each one handed out is noted.
+    pub fn instant_next(&mut self, now_ms: u64) -> Vec<HeldZap> {
+        let now_secs = now_ms / 1000;
+        let limits = self.limits();
+        let mut today = (self.paid_today_msat(now_ms) + 999) / 1000;
+        let mut out = Vec::new();
+        for z in self.held.iter_mut() {
+            if z.state != ZAP_WAITING { continue; }
+            if !z.live_at(now_secs) { z.state = ZAP_EXPIRED.into(); z.reported = false; continue; }
+            let sats = (z.amount_msat + 999) / 1000;
+            if sats > limits.per_payment_sats || today.saturating_add(sats) > limits.per_day_sats {
+                z.state = ZAP_NOT_PAID.into(); z.why = Some("limit".into()); z.reported = false; continue;
+            }
+            today = today.saturating_add(sats);
+            fee_cap_note(&z.payment_hash, z.amount_msat, now_ms);
+            out.push(z.clone());
+        }
+        out
+    }
+    /// How a held zap's payment ended. Paid: counted in the day's total, once. Not paid: with the reason.
+    pub fn instant_result(&mut self, request_id: &str, paid: bool, why: Option<String>, now_ms: u64) -> LijResult<HeldZap> {
+        let id = request_id.to_ascii_lowercase();
+        let i = self.held.iter().position(|z| z.request_id == id).ok_or_else(|| LijError::Node("NWC: no such held zap".into()))?;
+        if self.held[i].state == ZAP_WAITING {
+            if paid {
+                self.held[i].state = ZAP_PAID.into(); self.held[i].why = None;
+                let (conn, msat, payee, hash) = (self.held[i].conn_id, self.held[i].amount_msat, self.held[i].payee.clone(), self.held[i].payment_hash.clone());
+                self.record_paid(conn, msat, &payee, &hash, now_ms);
+            } else {
+                self.held[i].state = ZAP_NOT_PAID.into();
+                self.held[i].why = Some(why.unwrap_or_else(|| "failed".into()));
+            }
+            self.held[i].reported = false;
+            fee_cap_drop(&self.held[i].payment_hash);
+        }
+        Ok(self.held[i].clone())
+    }
+    /// The provider has been told how this zap ended. A paid one then leaves the list (its row is the payment's own).
+    pub fn instant_reported(&mut self, request_id: &str) {
+        let id = request_id.to_ascii_lowercase();
+        if let Some(z) = self.held.iter_mut().find(|z| z.request_id == id) { z.reported = true; }
+        self.held.retain(|z| !(z.state == ZAP_PAID && z.reported));
+    }
+    /// Retry (the wallet user's tap): a zap that was not paid waits again — never after a change of provider, and
+    /// only while its invoice and its hold live.
+    pub fn instant_retry(&mut self, request_id: &str, now_ms: u64) -> LijResult<()> {
+        let id = request_id.to_ascii_lowercase();
+        let z = self.held.iter_mut().find(|z| z.request_id == id).ok_or_else(|| LijError::Node("NWC: no such held zap".into()))?;
+        if !z.can_retry(now_ms / 1000) { return Err(LijError::Node("NWC: this zap cannot be tried again".into())); }
+        z.state = ZAP_WAITING.into(); z.why = None;
+        Ok(())
+    }
+    /// Dismiss (the wallet user's tap): a closed zap's row goes.
+    pub fn instant_dismiss(&mut self, request_id: &str) {
+        let id = request_id.to_ascii_lowercase();
+        self.held.retain(|z| !(z.request_id == id && (z.state == ZAP_NOT_PAID || z.state == ZAP_EXPIRED)));
+    }
+    /// The zaps whose end the provider has still to be told: (request id, outcome word of lijox.nwc_instant_done).
+    pub fn instant_unreported(&self) -> Vec<(String, &'static str)> {
+        self.held.iter().filter(|z| !z.reported && z.state != ZAP_WAITING).map(|z| (z.request_id.clone(), match (z.state.as_str(), z.why.as_deref()) {
+            (ZAP_PAID, _) => "paid", (ZAP_EXPIRED, _) => "expired", (_, Some(WHY_SWITCHED)) => "abandoned", _ => "not_paid",
+        })).collect()
+    }
+    /// Waiting zaps past their time become "expired" (read before the rows are drawn). → how many changed.
+    pub fn instant_expire(&mut self, now_ms: u64) -> usize {
+        let now_secs = now_ms / 1000; let mut n = 0;
+        for z in self.held.iter_mut() { if z.state == ZAP_WAITING && !z.live_at(now_secs) { z.state = ZAP_EXPIRED.into(); z.reported = false; n += 1; } }
+        n
+    }
+    fn trim_held(&mut self) {
+        let closed = |z: &HeldZap| z.state == ZAP_NOT_PAID || z.state == ZAP_EXPIRED;
+        while self.held.iter().filter(|z| closed(z)).count() > HELD_CLOSED_MAX {
+            if let Some(i) = self.held.iter().position(closed) { self.held.remove(i); } else { break; }
+        }
     }
 
     pub fn set_limits(&mut self, l: Limits) -> LijResult<()> {
@@ -683,6 +950,33 @@ pub fn save(storage: &dyn crate::storage::LijStorage, s: &Store) -> LijResult<()
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // The events a connection makes
 // ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// v419: THE MESSAGE THAT CARRIES THE KEYS — the params of `lijox.nwc_instant_set`: { v: 1, to, from, box }.
+/// `box` is NIP-44 v2 (the functions above, gated by the official vectors) under ECDH(`one_time`, the provider's
+/// memory key `to`) of { on, conns: [{ service_pk, sk }], limits: { per_payment_sats, per_day_sats, paid_24h_msat },
+/// ts }. With the choice Off, or no connection switched on, it says { on: false, conns: [] } — the provider then
+/// drops what it holds. THE ONE PLACE A SERVICE SECRET LEAVES THE STORE. → (params, connections carried).
+pub fn instant_set_params(store: &Store, provider_key_hex: &str, now_ms: u64) -> LijResult<(serde_json::Value, usize)> {
+    let one_time = SecretKey::new(&mut rand::thread_rng());
+    instant_set_params_with(store, provider_key_hex, &one_time, now_ms)
+}
+/// The same with the one-time key given (the tests).
+pub fn instant_set_params_with(store: &Store, provider_key_hex: &str, one_time: &SecretKey, now_ms: u64) -> LijResult<(serde_json::Value, usize)> {
+    let to = pubkey_from_hex(provider_key_hex)?;
+    let conns: Vec<serde_json::Value> = store.instant_conns(now_ms).iter().map(|c| serde_json::json!({ "service_pk": c.service_pk, "sk": c.service_sk })).collect();
+    let n = conns.len();
+    let limits = store.limits();
+    let inner = serde_json::json!({
+        "on": n > 0,
+        "conns": conns,
+        "limits": { "per_payment_sats": limits.per_payment_sats, "per_day_sats": limits.per_day_sats, "paid_24h_msat": store.paid_today_msat(now_ms) },
+        "ts": now_ms / 1000,
+    }).to_string();
+    let secp = Secp256k1::new();
+    let from = hex::encode(Keypair::from_secret_key(&secp, one_time).x_only_public_key().0.serialize());
+    let boxed = nip44_encrypt(&conversation_key(one_time, &to)?, &inner)?;
+    Ok((serde_json::json!({ "v": 1, "to": provider_key_hex.to_ascii_lowercase(), "from": from, "box": boxed }), n))
+}
 
 fn secret_of(c: &Connection) -> LijResult<SecretKey> {
     if c.ended.is_some() || c.service_sk.is_empty() {
@@ -1296,4 +1590,203 @@ mod tests {
         save(&st, &s).unwrap();
         assert_eq!(load(&st).unwrap(), s);
     }
+    // ── v419: the provider answers a zap at once — the wallet's half; the NWC fee cap ──
+
+    #[test]
+    fn v419_fee_cap_values_list_and_route_fee() {
+        assert_eq!(fee_cap_msat(21_000), 10_000);          // 21 sats: the floor of 10 sats
+        assert_eq!(fee_cap_msat(1_000_000), 10_000);       // 1,000 sats: 1% is 10 sats
+        assert_eq!(fee_cap_msat(1_001_000), 10_010);       // 1,001 sats
+        assert_eq!(fee_cap_msat(5_000_000), 50_000);       // 5,000 sats
+        // the list: an NWC payment is known by its payment hash; every other payment has no entry
+        let h1 = "aa".repeat(32); let h2 = "bb".repeat(32);
+        assert_eq!(fee_cap_for(&h1, 1_000), None);
+        fee_cap_note(&h1, 5_000_000, 1_000);
+        assert_eq!(fee_cap_for(&h1, 2_000), Some(50_000));
+        assert_eq!(fee_cap_for(&h1.to_uppercase(), 2_000), Some(50_000));
+        assert_eq!(fee_cap_for(&h2, 2_000), None);
+        assert_eq!(fee_cap_for(&h1, 1_000 + FEE_CAP_ENTRY_MS), None);                           // two hours
+        fee_cap_note(&h1, 21_000, 3_000); assert_eq!(fee_cap_for(&h1, 3_000), Some(10_000));     // noted again: one entry, the new cap
+        fee_cap_drop(&h1); assert_eq!(fee_cap_for(&h1, 3_000), None);                           // the payment's result ends it
+        fee_cap_note("short", 21_000, 1); fee_cap_note(&h2, 0, 1); assert_eq!(fee_cap_for(&h2, 1), None);
+        for i in 0..(FEE_CAP_ENTRIES_MAX + 5) { fee_cap_note(&format!("{:064x}", i), 21_000, 10); }
+        assert_eq!(fee_cap_for(&format!("{:064x}", 0), 10), None);                               // the oldest went
+        assert_eq!(fee_cap_for(&format!("{:064x}", FEE_CAP_ENTRIES_MAX + 4), 10), Some(10_000));
+        // a route's whole fee: every hop but the last hops' amounts — the provider's own hop (the first) included
+        assert_eq!(route_fee_over_cap(&[vec![4_000, 6_000, 21_000]], 10_000), None);             // at the cap: it goes
+        assert_eq!(route_fee_over_cap(&[vec![4_000, 6_001, 21_000]], 10_000), Some(10_001));     // one millisat above: refused
+        assert_eq!(route_fee_over_cap(&[vec![21_000]], 10_000), None);                           // the payee is the provider: no fee
+        assert_eq!(route_fee_over_cap(&[vec![3_000, 2_000, 500_000], vec![3_000, 2_001, 500_000]], 10_000), Some(10_001));   // two shards, their fees together
+        assert_eq!(route_fee_over_cap(&[vec![3_000, 2_000, 500_000], vec![3_000, 2_000, 500_000]], 10_000), None);
+        assert_eq!(route_fee_over_cap(&[], 0), None);
+        // a route answer with no route (the provider's two answers, and anything unreadable)
+        assert!(route_answer_is_empty(r#"{"ok":false,"error":"no_route","routes":[]}"#));
+        assert!(route_answer_is_empty(r#"{"ok":false,"error":"fee_over_limit","routes":[],"fee_msat":3001,"limit_msat":3000}"#));
+        assert!(route_answer_is_empty("not json")); assert!(route_answer_is_empty(r#"{"message":"x"}"#));
+        assert!(!route_answer_is_empty(r#"{"routes":[{"hops":[]}]}"#));
+        assert_eq!(fee_over_cap_code(10_001, 10_000), "nwc_fee_over_cap:10001:10000");
+        assert_eq!(no_route_in_cap_code(10_000), "nwc_no_route_in_cap:10000");
+    }
+
+    #[test]
+    fn v419_held_zaps_take_next_result_retry_and_a_change_of_provider() {
+        let (mut s, a, csk) = store_with_conn();
+        s.set_limits(Limits { per_payment_sats: 300_000, per_day_sats: 600_000, connection_days: 90, request_ttl_secs: 600 }).unwrap();
+        let c = s.get(a.id).unwrap().clone();
+        let net = bitcoin::Network::Bitcoin;
+        let then: u64 = 1_496_314_658 + 10;   // inside the invoice's 60 s
+        let body = format!(r#"{{"method":"pay_invoice","params":{{"invoice":"{}"}}}}"#, INVOICE_MAINNET);
+        // a request as old as a provider may hold one: open_request refuses it by its age — take opens it
+        let ev = client_request(&csk, &a.service_pk, then - 3_000, &body, vec![]);
+        assert!(open_request(&s, &c, &ev, net, then).is_err());
+        let z = s.take(&c, &ev, net, then * 1000, then + 40).unwrap();
+        assert_eq!((z.state.as_str(), z.amount_msat, z.app.as_str(), z.conn_id), (ZAP_WAITING, 250_000_000, "Nostur", a.id));
+        assert_eq!((z.payment_hash.len(), z.payee.len(), z.invoice.as_str()), (64, 66, INVOICE_MAINNET));
+        // the same request twice → the kept one
+        assert_eq!(s.take(&c, &ev, net, (then + 5) * 1000, then + 40).unwrap(), z);
+        assert_eq!(s.held.len(), 1);
+        // not this connection's app · a changed request · not pay_invoice: not taken
+        let other = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        assert!(s.take(&c, &client_request(&other, &a.service_pk, then, &body, vec![]), net, then * 1000, then + 40).is_err());
+        let mut bad = client_request(&csk, &a.service_pk, then, &body, vec![]); bad.content.push('A');
+        assert!(s.take(&c, &bad, net, then * 1000, then + 40).is_err());
+        assert!(s.take(&c, &client_request(&csk, &a.service_pk, then, r#"{"method":"get_info"}"#, vec![]), net, then * 1000, then + 40).is_err());
+        assert_eq!(s.held.len(), 1);
+        // handed out to be paid, inside the limits; its fee cap noted (1% of 250,000 sats)
+        assert_eq!(s.instant_next(then * 1000).len(), 1);
+        assert_eq!(fee_cap_for(&z.payment_hash, then * 1000), Some(2_500_000));
+        // paid: in the day's total ONCE; the cap's entry gone; the provider told → it leaves the list
+        let r = s.instant_result(&z.request_id, true, None, then * 1000).unwrap();
+        assert_eq!(r.state, ZAP_PAID); assert_eq!(s.paid_today_msat(then * 1000), 250_000_000);
+        s.instant_result(&z.request_id, true, None, then * 1000).unwrap();
+        assert_eq!(s.paid_today_msat(then * 1000), 250_000_000);
+        assert_eq!(fee_cap_for(&z.payment_hash, then * 1000), None);
+        assert_eq!(s.instant_unreported(), vec![(z.request_id.clone(), "paid")]);
+        s.instant_reported(&z.request_id); assert!(s.held.is_empty());
+        // two more: the first fits the day (500,000 of 600,000), the second would pass it → not paid (limit), Retry open
+        let e2 = client_request(&csk, &a.service_pk, then + 1, &body, vec![]);
+        let e3 = client_request(&csk, &a.service_pk, then + 2, &body, vec![]);
+        s.take(&c, &e2, net, then * 1000, then + 40).unwrap(); s.take(&c, &e3, net, then * 1000, then + 40).unwrap();
+        let out = s.instant_next(then * 1000);
+        assert_eq!(out.len(), 1); assert_eq!(out[0].request_id, e2.id);
+        let z3 = s.held.iter().find(|z| z.request_id == e3.id).unwrap().clone();
+        assert_eq!((z3.state.as_str(), z3.why.as_deref()), (ZAP_NOT_PAID, Some("limit")));
+        assert!(z3.can_retry(then));
+        // not paid by the fee cap, with the two numbers; Retry puts it back in line while the invoice lives
+        let r = s.instant_result(&e2.id, false, Some("fee:10001:10000".into()), then * 1000).unwrap();
+        assert_eq!((r.state.as_str(), r.why.as_deref()), (ZAP_NOT_PAID, Some("fee:10001:10000")));
+        s.instant_retry(&e2.id, then * 1000).unwrap();
+        assert_eq!(s.held.iter().find(|z| z.request_id == e2.id).unwrap().state, ZAP_WAITING);
+        // past the provider's hold: expired when it would be handed out; no Retry for either
+        assert!(s.instant_next((then + 41) * 1000).is_empty());
+        assert_eq!(s.held.iter().find(|z| z.request_id == e2.id).unwrap().state, ZAP_EXPIRED);
+        assert!(s.instant_retry(&e2.id, (then + 41) * 1000).is_err());
+        assert!(s.instant_retry(&e3.id, (then + 41) * 1000).is_err());
+        // taken after its time → it lands as expired, WITH ITS AMOUNT
+        let e4 = client_request(&csk, &a.service_pk, then + 3, &body, vec![]);
+        let z4 = s.take(&c, &e4, net, (then + 100) * 1000, then + 40).unwrap();
+        assert_eq!((z4.state.as_str(), z4.amount_msat), (ZAP_EXPIRED, 250_000_000));
+        // no reply event exists for a held zap: nothing here makes one (reply_event is the only maker, and it is not called)
+        // Dismiss removes a closed one, and only a closed one
+        s.instant_dismiss(&e4.id); assert!(!s.held.iter().any(|z| z.request_id == e4.id));
+        let e5 = client_request(&csk, &a.service_pk, then + 4, &body, vec![]);
+        s.take(&c, &e5, net, then * 1000, then + 40).unwrap();
+        s.instant_dismiss(&e5.id); assert!(s.held.iter().any(|z| z.request_id == e5.id));   // waiting: not dismissed
+        let mut un = s.instant_unreported(); un.sort();
+        let mut want = vec![(e2.id.clone(), "expired"), (e3.id.clone(), "not_paid")]; want.sort();
+        assert_eq!(un, want);
+        // waiting zaps past their time are read as expired before the rows are drawn
+        assert_eq!(s.clone().instant_expire((then + 41) * 1000), 1);
+        // A CHANGE OF PROVIDER (N3): the waiting one and the not-paid one both end not paid / switched — no Retry, never
+        // handed out again; the expired one stays expired; the choice goes Off; every connection's switch goes Off
+        s.set_instant_choice(true, ""); s.set_instant_conn(a.id, true).unwrap();
+        // a "revoked" end closes no zap
+        let mut s_rev = s.clone(); s_rev.end_all("revoked");
+        assert_eq!(s_rev.held.iter().find(|z| z.request_id == e5.id).unwrap().state, ZAP_WAITING); assert!(s_rev.instant_on);
+        s.end_all(WHY_SWITCHED);
+        let st = |s: &Store, id: &str| { let z = s.held.iter().find(|z| z.request_id == id).unwrap(); (z.state.clone(), z.why.clone()) };
+        assert_eq!(st(&s, &e5.id), (ZAP_NOT_PAID.to_string(), Some(WHY_SWITCHED.to_string())));
+        assert_eq!(st(&s, &e3.id), (ZAP_NOT_PAID.to_string(), Some(WHY_SWITCHED.to_string())));
+        assert_eq!(st(&s, &e2.id).0, ZAP_EXPIRED);
+        assert!(!s.instant_on); assert!(s.off_pending.is_none()); assert!(s.conns.iter().all(|c| !c.instant && c.service_sk.is_empty()));
+        assert!(s.instant_next(then * 1000).is_empty());
+        assert!(!s.held.iter().find(|z| z.request_id == e5.id).unwrap().can_retry(then));
+        assert!(s.instant_retry(&e5.id, then * 1000).is_err());
+        assert!(s.instant_unreported().contains(&(e5.id.clone(), "abandoned")));
+        // the closed ones are kept for their rows, fifty at most
+        let mut many = Store::default();
+        for i in 0..(HELD_CLOSED_MAX + 3) {
+            many.held.push(HeldZap { request_id: format!("{:064x}", i), conn_id: 1, app: "x".into(), invoice: "i".into(), amount_msat: 1, payee: "p".into(), payment_hash: "h".into(), taken_ms: 0, until_s: 0, invoice_expires_at: 0, state: ZAP_EXPIRED.into(), why: None, reported: true });
+            many.trim_held();
+        }
+        assert_eq!(many.held.len(), HELD_CLOSED_MAX); assert_eq!(many.held[0].request_id, format!("{:064x}", 3));
+        // an OLDER store (no new field) loads, everything Off and empty; the new one round-trips through storage
+        let old = r#"{"conns":[{"id":1,"name":"Nostur","service_sk":"11","service_pk":"22","client_pk":"33","relay":"wss://x/nwc","created_ms":1,"expires_ms":2}],"limits":null,"paid":[],"next_id":2}"#;
+        let o: Store = serde_json::from_str(old).unwrap();
+        assert!(!o.instant_on && o.held.is_empty() && o.off_pending.is_none() && !o.conns[0].instant);
+        let mem = crate::storage::native_storage::MemoryStorage::new();
+        save(&mem, &s).unwrap(); assert_eq!(load(&mem).unwrap(), s);
+    }
+
+    #[test]
+    fn v419_the_keys_message_is_built_for_the_provider_alone() {
+        let (mut s, a, _csk) = store_with_conn();
+        let b = s.add("Damus", "wss://lijox-lsp.example/nwc", 1_000_000).unwrap();
+        let provider_sk = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let secp = Secp256k1::new();
+        let provider_pk = hex::encode(Keypair::from_secret_key(&secp, &provider_sk).x_only_public_key().0.serialize());
+        assert_eq!(provider_pk, "56b328b30c8bf5839e24058747879408bdb36241dc9c2e7c619faa12b2920967");
+        let one = SecretKey::from_slice(&[5u8; 32]).unwrap();
+        let open = |params: &serde_json::Value| -> serde_json::Value {
+            let from = pubkey_from_hex(params["from"].as_str().unwrap()).unwrap();
+            serde_json::from_str(&nip44_decrypt(&conversation_key(&provider_sk, &from).unwrap(), params["box"].as_str().unwrap()).unwrap()).unwrap()
+        };
+        // the choice Off (the default): on false and no key — even with a connection switched on
+        s.set_instant_conn(a.id, true).unwrap();
+        let (p, n) = instant_set_params_with(&s, &provider_pk, &one, 2_000_000).unwrap();
+        let inner = open(&p);
+        assert_eq!(n, 0); assert_eq!(inner["on"], false); assert!(inner["conns"].as_array().unwrap().is_empty());
+        assert_eq!((p["v"].as_u64(), p["to"].as_str(), p["from"].as_str()), (Some(1), Some(provider_pk.as_str()), Some("62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7")));
+        // the choice On: ONLY the connection switched on, with its key; the limits and the day's total ride along
+        s.set_instant_choice(true, "");
+        s.record_paid(a.id, 21_000, "02aa", "cc", 1_900_000);
+        let sk_a = s.get(a.id).unwrap().service_sk.clone();
+        let (p, n) = instant_set_params_with(&s, &provider_pk, &one, 2_000_000).unwrap();
+        let inner = open(&p);
+        assert_eq!(n, 1); assert_eq!(inner["on"], true);
+        assert_eq!(inner["conns"], serde_json::json!([{ "service_pk": a.service_pk, "sk": sk_a }]));
+        assert_eq!(inner["limits"], serde_json::json!({ "per_payment_sats": 5000, "per_day_sats": 20000, "paid_24h_msat": 21000 }));
+        assert_eq!(inner["ts"], 2_000);
+        // nothing of a key is outside the box, and a stranger's key does not open it
+        assert!(!serde_json::json!({ "v": p["v"], "to": p["to"], "from": p["from"] }).to_string().contains(&sk_a));
+        assert!(!p["box"].as_str().unwrap().contains(&sk_a));
+        let stranger = SecretKey::from_slice(&[8u8; 32]).unwrap();
+        assert!(nip44_decrypt(&conversation_key(&stranger, &pubkey_from_hex(p["from"].as_str().unwrap()).unwrap()).unwrap(), p["box"].as_str().unwrap()).is_err());
+        // THE ADAPTER'S OWN FORM: a message its nip44.js made for these two keys (adapter 0.155.0) opens here
+        let from_adapter = "AgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH45VdbKwGb+WOmI2nB86YAXh7b3f6DHc3w6KFA/bNrw9XIEKNvaoOTINyOqLz60OmlAVO6sJ9NtqItGV20eBI7aH5l42uJIrMDZaAQ7u5Pz4wKNcEYxkQOAk6v1NclBWrE+we7eox5BUr3wSmEorSx12mjWljFthmNKAiDWoUWTQiSH0CH6lY0E/w5xJ1baHdx/Col/+nV0oBVqrTXuuLdYoBX2xjsXPYQ0E/44Ah1WWiKQBqu8wolAYzYjR5h1TFuzDeHnPlvMqgJdHB+CWJIF/Hmt+a19tdFlrFJI36qOb4heUHLhZbmVIJW06ywISkWDECeOqCUDjF8tOgIr5SGPgaVgvETvseXGY/4eIDl19tr0BXjMF5IN0ovtOA7DcMFS3eqi9JDVazi/laSx4XCrzjMSv9k4YTrM1hBIAczq962fObQFPorib+9ATzxr8C90pmP6i4sOydvohRYlonA7m+";
+        let one_pk = pubkey_from_hex("62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7").unwrap();
+        let got: serde_json::Value = serde_json::from_str(&nip44_decrypt(&conversation_key(&provider_sk, &one_pk).unwrap(), from_adapter).unwrap()).unwrap();
+        assert_eq!(got["conns"][0]["sk"], "cd".repeat(32)); assert_eq!(got["limits"]["paid_24h_msat"], 21000); assert_eq!(got["ts"], 2000);
+        // and the same text encrypted HERE with the same one-time key and nonce is the adapter's payload, byte for byte
+        let text = r#"{"on":true,"conns":[{"service_pk":"abababababababababababababababababababababababababababababababab","sk":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}],"limits":{"per_payment_sats":5000,"per_day_sats":20000,"paid_24h_msat":21000},"ts":2000}"#;
+        let to = pubkey_from_hex(&provider_pk).unwrap();
+        assert_eq!(nip44_encrypt_with_nonce(&conversation_key(&one, &to).unwrap(), &[7u8; 32], text).unwrap(), from_adapter);
+        // an ended connection's key does not go; the other connection is Off until it is switched on
+        s.end(a.id, "revoked").unwrap();
+        assert_eq!(instant_set_params_with(&s, &provider_pk, &one, 2_000_000).unwrap().1, 0);
+        assert!(s.set_instant_conn(a.id, true).is_err());
+        s.set_instant_conn(b.id, true).unwrap();
+        assert_eq!(instant_set_params_with(&s, &provider_pk, &one, 2_000_000).unwrap().1, 1);
+        // an expired connection's key does not go
+        assert_eq!(instant_set_params_with(&s, &provider_pk, &one, 1_000_000 + 91 * 24 * 3600 * 1000).unwrap().1, 0);
+        // Off notes the provider still to be told; On clears the note
+        s.set_instant_choice(false, "02AB"); assert_eq!(s.off_pending.as_deref(), Some("02ab"));
+        assert_eq!(instant_set_params_with(&s, &provider_pk, &one, 2_000_000).unwrap().1, 0);
+        s.set_instant_choice(true, "02ab"); assert!(s.off_pending.is_none());
+        // a fresh one-time key each time; a provider key that is no key is refused
+        let (p1, _) = instant_set_params(&s, &provider_pk, 2_000_000).unwrap(); let (p2, _) = instant_set_params(&s, &provider_pk, 2_000_000).unwrap();
+        assert_ne!(p1["from"], p2["from"]); assert_ne!(p1["box"], p2["box"]);
+        assert!(instant_set_params(&s, "zz", 1).is_err());
+    }
+
 }

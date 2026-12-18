@@ -11,7 +11,7 @@
 // v873 (S51, DP): /pkg/ is served CACHE-FIRST on an exact-version hit (the pair is ?v= keyed) — the network only
 // for a version this cache does not hold; the install copies an exact-version engine file from an earlier
 // build's cache instead of re-fetching it. Everything else stays network-first as described above.
-const CACHE = 'lij-offline-v1277';  // v468 RITUAL: bump with EVERY page build — a changed sw.js re-runs install, refreshing the precached shell (the SW sat unchanged since v400, freezing iOS's offline-served index at v400-era)
+const CACHE = 'lij-offline-v1279';  // v468 RITUAL: bump with EVERY page build — a changed sw.js re-runs install, refreshing the precached shell (the SW sat unchanged since v400, freezing iOS's offline-served index at v400-era)
 // v687 (S45, DP): UPDATES DIAL. The mode lives in a settings cache that
 // survives CACHE bumps, so a freshly installed sw.js can read it in its own
 // install event. Under 'ask' the new build precaches, describes itself (page
@@ -35,7 +35,7 @@ const PENDING_KEY = '/__lij_pending_build';
 const REACH_KEY = '/__lij_reach';
 const COPY_KEY = '/__lij_files_copy';
 const FILES_COPY = 'https://lij-git.pages.dev';   // v1058: the Pages project is lij-git (v1057 named a host that does not exist)
-/* LIJ_EXPECTED_BEGIN */ const LIJ_EXPECTED = { '/wallet/': '6f90e3d2ae541d8350670d2474aec0b7ce823fc2e3b53bad5b51188defa983bf', '/wallet/index.html': '6f90e3d2ae541d8350670d2474aec0b7ce823fc2e3b53bad5b51188defa983bf', '/styles.css?v=328': '2d3af7a0cf38d26ae46ef9e74424ca059fbfd4c042f3ac308f85043a6e4fa993', '/wood-hinoki.jpg?v=1': 'a4fe645c952c1ea59c9a6f40b0a59b1420aa4252c065bc7118a0d22a1053bc63', '/pkg/lij_wasm.js?v=418': 'b5b3979b605ec301de92fafcbc45e94233abf3a9379b8584ae478557ba0c18da', '/pkg/lij_wasm_bg.wasm?v=418': 'fad9c7fc39de583f3d643c1cd555eb03a7ab6dd805235959be3d471784ffe548', '/fonts/geist-sans-400.woff2': 'faed18848df4a6e1b5503b589bbbc055fbdab0e1780781edf5105457395e1e5d', '/fonts/geist-sans-500.woff2': '0b50074337a05ed834a1474d3d13fc6bd8480e2ce3075d02f1d38c017a8ac2a4', '/fonts/geist-mono-400.woff2': 'c88d20967768754cbdca230acd74ecb25de78d0dc47e31694aa8bd2c528fec26', '/fonts/geist-mono-500.woff2': '7b0d8cbf68357ade96d7d7d7721578ac6e8935aab14da68b89d31cc5816c323c', '/vendor/qrcode.min.js': 'c541ef06327885a8415bca8df6071e14189b4855336def4f36db54bde8484f36', '/vendor/qr-scanner.min.js': '0564e4cf84b94cac80213b4f779bd215bb0876a91c19df28baf97766f4fd5484', '/vendor/qr-scanner-worker.min.js': 'f4d8445f5a15c4e5f71a8c8c062c6443f09db370b8d3fe1fbdc7fe7889630d14', '/vendor/bc-ur.min.js': 'af24ecc278152f563077058574b8ef7556f071eb0b04e4c1e0b0f263620dcc14' }; /* LIJ_EXPECTED_END */
+/* LIJ_EXPECTED_BEGIN */ const LIJ_EXPECTED = { '/wallet/': '9d0ffd1cdcea68642fc170a9a0c660ab5e787ae7a2ad347a6cff006c15a541ce', '/wallet/index.html': '9d0ffd1cdcea68642fc170a9a0c660ab5e787ae7a2ad347a6cff006c15a541ce', '/styles.css?v=328': '2d3af7a0cf38d26ae46ef9e74424ca059fbfd4c042f3ac308f85043a6e4fa993', '/wood-hinoki.jpg?v=1': 'a4fe645c952c1ea59c9a6f40b0a59b1420aa4252c065bc7118a0d22a1053bc63', '/pkg/lij_wasm.js?v=419': '2c3210eb8ddd69be6697189a0e72f404c9be32c1e53825e310934d74b861f603', '/pkg/lij_wasm_bg.wasm?v=419': 'de97c94d999df07a8d63e2d2c0c24209e92be124387b9483fec5835a3349bc26', '/fonts/geist-sans-400.woff2': 'faed18848df4a6e1b5503b589bbbc055fbdab0e1780781edf5105457395e1e5d', '/fonts/geist-sans-500.woff2': '0b50074337a05ed834a1474d3d13fc6bd8480e2ce3075d02f1d38c017a8ac2a4', '/fonts/geist-mono-400.woff2': 'c88d20967768754cbdca230acd74ecb25de78d0dc47e31694aa8bd2c528fec26', '/fonts/geist-mono-500.woff2': '7b0d8cbf68357ade96d7d7d7721578ac6e8935aab14da68b89d31cc5816c323c', '/vendor/qrcode.min.js': 'c541ef06327885a8415bca8df6071e14189b4855336def4f36db54bde8484f36', '/vendor/qr-scanner.min.js': '0564e4cf84b94cac80213b4f779bd215bb0876a91c19df28baf97766f4fd5484', '/vendor/qr-scanner-worker.min.js': 'f4d8445f5a15c4e5f71a8c8c062c6443f09db370b8d3fe1fbdc7fe7889630d14', '/vendor/bc-ur.min.js': 'af24ecc278152f563077058574b8ef7556f071eb0b04e4c1e0b0f263620dcc14' }; /* LIJ_EXPECTED_END */
 async function readSetting(key) { try { const c = await caches.open(SETTINGS_CACHE); const r = await c.match(key); return r ? await r.json() : null; } catch (e) { return null; } }
 async function readReach() { const j = await readSetting(REACH_KEY); const v = j && j.pref; return (v === 'never-cloudflare' || v === 'cloudflare-first') ? v : 'direct-first'; }
 async function copyBase() { const j = await readSetting(COPY_KEY); return (j && typeof j.url === 'string' && /^https?:\/\//.test(j.url)) ? j.url.replace(/\/+$/, '') : FILES_COPY; }
@@ -55,8 +55,8 @@ const PRECACHE = [
   '/wallet/index.html',
   '/styles.css?v=328',
   '/wood-hinoki.jpg?v=1',   // v623: hinoki wood-motif plane image \u2014 a future buster flip updates the page token, the tile, and this line together (parity law)   // v579: styles buster flip — precache moves in lockstep (the parity lesson generalized)
-  '/pkg/lij_wasm.js?v=418',   // v567 (S37 ROOT-CAUSE): precache pinned at v214 since S34 while the page moved to v218 (S36 flips v215-218 never updated this list) — with the v472 exact-or-nothing /pkg law, OFFLINE ENGINE LOAD was impossible on every device. The sanity pass now asserts page-buster == precache version, permanently.
-  '/pkg/lij_wasm_bg.wasm?v=418',
+  '/pkg/lij_wasm.js?v=419',   // v567 (S37 ROOT-CAUSE): precache pinned at v214 since S34 while the page moved to v218 (S36 flips v215-218 never updated this list) — with the v472 exact-or-nothing /pkg law, OFFLINE ENGINE LOAD was impossible on every device. The sanity pass now asserts page-buster == precache version, permanently.
+  '/pkg/lij_wasm_bg.wasm?v=419',
   '/fonts/geist-sans-400.woff2',
   '/fonts/geist-sans-500.woff2',
   '/fonts/geist-mono-400.woff2',
@@ -242,6 +242,9 @@ self.addEventListener('push', (e) => {
     if (data.t === 'nwc') {   // v855 (S50, NWC): a Nostr app's request waits at the provider — content-free; the wallet fetches it on open
       title = 'NWC request waiting';
       body = foreground ? 'A Nostr app is asking your open wallet to pay.' : 'Open the LiJ app to see it.';
+    } else if (data.t === 'nwc_zap') {   // v1279 (adapter 0.155.0, DP 2026-12-17): the provider answered a zap "paid" and holds it — LiJ pays it when it is open. Content-free: r says which notice (0 the first, 1 and 2 the reminders)
+      title = 'A zap is waiting';
+      body = foreground ? 'Your open wallet is sending it now.' : (Number(data.r) === 2 ? 'Your zap is still waiting \u2014 open LiJ to send it before it expires.' : 'Open LiJ to send it.');
     } else if (data.t === 'tatara') {   // v990 (S58): the Mix — a pool this phone has a seat in is starting
       title = 'Your Mix pool is starting';
       body = 'Open LiJ within 3 minutes and keep it open while the pool sets up.';
